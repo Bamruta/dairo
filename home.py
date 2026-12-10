@@ -1,104 +1,122 @@
+
 import os
 import json
 import numpy as np
 import tensorflow as tf
 import dairo
 
+from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
-# ==================================================
-# 1. CONFIGURATION
-# ==================================================
+# --------------------------------
+# 1. Configuration
+# --------------------------------
+
+EPOCHS = 50
+BATCH_SIZE = 16
+LEARNING_RATE = 0.001
+
+OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/tmp/model-output")
+MODEL_VERSION_DIR = os.path.join(OUTPUT_DIR, "1")
+
+os.makedirs(MODEL_VERSION_DIR, exist_ok=True)
 
 np.random.seed(42)
 tf.random.set_seed(42)
 
-OUTPUT_DIR = "/tmp/model-output"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-WINDOW_SIZE = 7
-EPOCHS = 50
-BATCH_SIZE = 16
-
 print("TensorFlow version:", tf.__version__)
-print("DAIRO SDK imported successfully")
 
-# ==================================================
-# 2. GENERATE RETAIL SALES DATA
-# ==================================================
+# --------------------------------
+# 2. Generate House Price Dataset
+# --------------------------------
 
-days = 500
-day = np.arange(days)
+samples = 1000
 
-sales = (
-    200
-    + 30 * np.sin(2 * np.pi * day / 7)
-    + 0.15 * day
-    + np.random.normal(0, 10, days)
-).astype(np.float32)
+area = np.random.randint(500, 4000, samples)
+bedrooms = np.random.randint(1, 6, samples)
+bathrooms = np.random.randint(1, 5, samples)
+age = np.random.randint(0, 40, samples)
 
-print("Total sales records:", len(sales))
-print("Sample sales:", sales[:10])
+# Generate sample house prices
+price = (
+    area * 3000
+    + bedrooms * 500000
+    + bathrooms * 300000
+    - age * 20000
+    + np.random.normal(0, 300000, samples)
+)
 
-# ==================================================
-# 3. PREPARE DATASET
-# Previous 7 days -> Predict next day
-# ==================================================
+price = np.maximum(price, 500000)
 
-X = []
-y = []
+X = np.column_stack([
+    area,
+    bedrooms,
+    bathrooms,
+    age
+]).astype(np.float32)
 
-for i in range(WINDOW_SIZE, len(sales)):
-    X.append(sales[i-WINDOW_SIZE:i])
-    y.append(sales[i])
+y = price.astype(np.float32)
 
-X = np.array(X, dtype=np.float32)
-y = np.array(y, dtype=np.float32)
+print("Total dataset samples:", len(X))
+print("Input features:", X.shape)
+print("Target values:", y.shape)
 
-# Chronological train/test split
-split = int(len(X) * 0.8)
+# --------------------------------
+# 3. Split Dataset
+# --------------------------------
 
-X_train = X[:split]
-X_test = X[split:]
+X_train, X_test, y_train, y_test = train_test_split(
+    X,
+    y,
+    test_size=0.2,
+    random_state=42
+)
 
-y_train = y[:split]
-y_test = y[split:]
-
-# Normalize using training data only
-x_mean = float(X_train.mean())
-x_std = float(X_train.std())
-y_mean = float(y_train.mean())
-y_std = float(y_train.std())
+# Normalize input features using training data
+x_mean = X_train.mean(axis=0)
+x_std = X_train.std(axis=0)
 
 X_train_scaled = (X_train - x_mean) / x_std
 X_test_scaled = (X_test - x_mean) / x_std
+
+# Normalize target values
+y_mean = float(y_train.mean())
+y_std = float(y_train.std())
+
 y_train_scaled = (y_train - y_mean) / y_std
 
 print("Training samples:", len(X_train))
 print("Testing samples:", len(X_test))
 
-# ==================================================
-# 4. BUILD TENSORFLOW MODEL
-# ==================================================
+# --------------------------------
+# 4. Define TensorFlow Model
+# --------------------------------
 
 model = tf.keras.Sequential([
-    tf.keras.layers.Input(shape=(WINDOW_SIZE,)),
+    tf.keras.layers.Input(shape=(4,)),
+
+    tf.keras.layers.Dense(64, activation="relu"),
+
     tf.keras.layers.Dense(32, activation="relu"),
+
     tf.keras.layers.Dense(16, activation="relu"),
+
     tf.keras.layers.Dense(1)
 ])
 
 model.compile(
-    optimizer="adam",
+    optimizer=tf.keras.optimizers.Adam(
+        learning_rate=LEARNING_RATE
+    ),
     loss="mse",
     metrics=["mae"]
 )
 
 model.summary()
 
-# ==================================================
-# 5. TRAIN MODEL
-# ==================================================
+# --------------------------------
+# 5. Train Model
+# --------------------------------
 
 history = model.fit(
     X_train_scaled,
@@ -111,119 +129,144 @@ history = model.fit(
 
 print("Training completed successfully.")
 
-# ==================================================
-# 6. EVALUATE MODEL
-# ==================================================
+# --------------------------------
+# 6. Evaluate Model
+# --------------------------------
 
 predictions_scaled = model.predict(
     X_test_scaled,
     verbose=0
 )
 
-# Convert predictions back to original sales values
-predictions = predictions_scaled.flatten() * y_std + y_mean
-
-mae = mean_absolute_error(y_test, predictions)
-rmse = np.sqrt(mean_squared_error(y_test, predictions))
-
-print("\nModel Evaluation")
-print("----------------")
-print("MAE:", round(float(mae), 2))
-print("RMSE:", round(float(rmse), 2))
-
-# ==================================================
-# 7. SAVE TENSORFLOW MODEL
-# ==================================================
-
-MODEL_PATH = os.path.join(
-    OUTPUT_DIR,
-    "sales_forecasting_model.keras"
+# Convert predictions to original price values
+predictions = (
+    predictions_scaled.flatten() * y_std + y_mean
 )
 
-model.save(MODEL_PATH)
+mae = mean_absolute_error(y_test, predictions)
 
-print("Model saved:", MODEL_PATH)
+rmse = np.sqrt(
+    mean_squared_error(y_test, predictions)
+)
 
-# ==================================================
-# 8. SAVE PREPROCESSING INFORMATION
-# ==================================================
+print("Test MAE:", round(float(mae), 2))
+print("Test RMSE:", round(float(rmse), 2))
+
+# --------------------------------
+# 7. Save TensorFlow Model
+# --------------------------------
+
+model_path = os.path.join(
+    MODEL_VERSION_DIR,
+    "model.keras"
+)
+
+model.save(model_path)
+
+print("TensorFlow model saved:", model_path)
+
+# --------------------------------
+# 8. Save Preprocessing Information
+# --------------------------------
 
 preprocessing = {
-    "window_size": WINDOW_SIZE,
-    "x_mean": x_mean,
-    "x_std": x_std,
-    "y_mean": y_mean,
-    "y_std": y_std
+    "input_features": [
+        "area",
+        "bedrooms",
+        "bathrooms",
+        "age"
+    ],
+    "feature_mean": x_mean.tolist(),
+    "feature_std": x_std.tolist(),
+    "target_mean": y_mean,
+    "target_std": y_std
 }
 
-with open(
-    os.path.join(OUTPUT_DIR, "preprocessing.json"), "w"
-) as f:
+preprocessing_path = os.path.join(
+    MODEL_VERSION_DIR,
+    "preprocessing.json"
+)
+
+with open(preprocessing_path, "w") as f:
     json.dump(preprocessing, f, indent=4)
 
-# ==================================================
-# 9. SAVE MODEL METRICS
-# ==================================================
+print("Preprocessing information saved.")
+
+# --------------------------------
+# 9. Save Training Metrics
+# --------------------------------
 
 metrics = {
-    "framework": "TensorFlow",
-    "use_case": "Retail Sales Forecasting",
-    "mae": float(mae),
-    "rmse": float(rmse),
+    "test_mae": float(mae),
+    "test_rmse": float(rmse),
     "epochs": EPOCHS,
-    "training_samples": len(X_train),
-    "testing_samples": len(X_test)
+    "final_training_loss": float(history.history["loss"][-1]),
+    "model_type": "TensorFlow",
+    "export_format": "Keras",
+    "dataset": "House Price Prediction",
+    "target": "House Price"
 }
 
-with open(
-    os.path.join(OUTPUT_DIR, "metrics.json"), "w"
-) as f:
+metrics_path = os.path.join(
+    OUTPUT_DIR,
+    "metrics.json"
+)
+
+with open(metrics_path, "w") as f:
     json.dump(metrics, f, indent=4)
 
-print("Metrics saved successfully.")
+print("Metrics saved:", metrics_path)
 
-# ==================================================
-# 10. TEST MODEL PREDICTION
-# ==================================================
+# --------------------------------
+# 10. Test Sample Prediction
+# --------------------------------
 
-last_7_days = np.array(
-    [[210, 225, 230, 220, 240, 250, 235]],
+sample_house = np.array(
+    [[1500, 3, 2, 10]],
     dtype=np.float32
 )
 
-last_7_days_scaled = (last_7_days - x_mean) / x_std
+sample_scaled = (sample_house - x_mean) / x_std
 
 predicted_scaled = model.predict(
-    last_7_days_scaled,
+    sample_scaled,
     verbose=0
 )
 
-predicted_sales = (
+predicted_price = (
     predicted_scaled[0][0] * y_std + y_mean
 )
 
-print("\nPrediction Result")
-print("-----------------")
-print("Previous 7 days sales:", last_7_days[0].tolist())
-print("Predicted next day sales:", round(float(predicted_sales), 2))
+print("\nSample House Details")
+print("--------------------")
+print("Area: 1500 sq ft")
+print("Bedrooms: 3")
+print("Bathrooms: 2")
+print("Age: 10 years")
 
-# ==================================================
-# 11. UPLOAD MODEL TO DAIRO
-# ==================================================
+print(
+    "Predicted House Price:",
+    round(float(predicted_price), 2)
+)
+
+# --------------------------------
+# 11. Upload Model Directory Using DAIRO SDK
+# --------------------------------
 
 print("\nUploading model artifacts to DAIRO...")
 
 dairo.save_model(OUTPUT_DIR)
 
-print("Model artifacts uploaded to DAIRO successfully.")
+print("DAIRO model upload request completed!")
 
-# ==================================================
-# 12. DISPLAY OUTPUT FILES
-# ==================================================
+# --------------------------------
+# 12. Display Generated Files
+# --------------------------------
 
 print("\nGenerated Model Files:")
 
-for file in os.listdir(OUTPUT_DIR):
-    print(file)
+for root, dirs, files in os.walk(OUTPUT_DIR):
+    for filename in files:
+        print(os.path.join(root, filename))
 
-print("\nTensorFlow training pipeline completed.")
+print("\nTensorFlow House Price Prediction completed successfully!")
