@@ -1,11 +1,9 @@
 
 # ============================================================
-# DAIRO MLOPS - PYSPARK END-TO-END JUPYTER NOTEBOOK
+# DAIRO MLOPS - PYSPARK END-TO-END EXECUTION
 # Random Forest Classification
 # Dataset: Synthetic Iris-like Dataset
-# Training, Evaluation, Saving and Model Validation
-# S3 Upload Excluded
-# No sklearn / No Internet / No boto3
+# Model Training, Evaluation, Saving, Loading and S3 Upload
 # ============================================================
 
 import os
@@ -32,7 +30,8 @@ print("\n1. CHECKING REQUIRED PACKAGES")
 
 required_packages = [
     "pyspark",
-    "numpy"
+    "numpy",
+    "boto3"
 ]
 
 for package in required_packages:
@@ -45,6 +44,7 @@ for package in required_packages:
 
 import numpy as np
 import pyspark
+import boto3
 
 from pyspark.sql import SparkSession
 
@@ -70,6 +70,7 @@ print("Operating System:", platform.platform())
 print("Python Executable:", sys.executable)
 print("PySpark Version:", pyspark.__version__)
 print("NumPy Version:", np.__version__)
+print("Boto3 Version:", boto3.__version__)
 
 
 # ------------------------------------------------------------
@@ -162,21 +163,18 @@ class_names = [
     "virginica"
 ]
 
-# Approximate feature distributions for three classes.
-# This is synthetic data, not the original Iris dataset.
-
 class_parameters = [
     {
         "means": [5.0, 3.4, 1.5, 0.2],
-        "std":   [0.25, 0.20, 0.15, 0.08]
+        "std": [0.25, 0.20, 0.15, 0.08]
     },
     {
         "means": [5.9, 2.8, 4.3, 1.3],
-        "std":   [0.35, 0.25, 0.35, 0.15]
+        "std": [0.35, 0.25, 0.35, 0.15]
     },
     {
         "means": [6.5, 3.0, 5.5, 2.0],
-        "std":   [0.35, 0.25, 0.35, 0.20]
+        "std": [0.35, 0.25, 0.35, 0.20]
     }
 ]
 
@@ -201,9 +199,9 @@ for class_index, params in enumerate(class_parameters):
             tuple(features) + (float(class_index),)
         )
 
-columns = feature_names + ["label"]
-
 random.shuffle(records)
+
+columns = feature_names + ["label"]
 
 df = spark.createDataFrame(
     records,
@@ -211,7 +209,7 @@ df = spark.createDataFrame(
 )
 
 print("Dataset Created Successfully")
-print("Dataset Name: Synthetic Iris-like Dataset")
+print("Dataset: Synthetic Iris-like Dataset")
 print("Total Samples:", df.count())
 print("Total Features:", len(feature_names))
 print("Target Classes:", class_names)
@@ -267,7 +265,6 @@ assembler = VectorAssembler(
 
 print("Input Features:", feature_names)
 print("Output Feature Column: features")
-print("Feature Engineering: SUCCESS")
 
 
 # ------------------------------------------------------------
@@ -371,11 +368,8 @@ def evaluate_model(metric_name):
 
 
 accuracy = evaluate_model("accuracy")
-
 precision = evaluate_model("weightedPrecision")
-
 recall = evaluate_model("weightedRecall")
-
 f1_score = evaluate_model("f1")
 
 print("Accuracy:", round(accuracy * 100, 2), "%")
@@ -408,7 +402,6 @@ matrix = [
 for row in confusion_rows:
 
     actual = int(row["label"])
-
     predicted = int(row["prediction"])
 
     matrix[actual][predicted] = int(row["count"])
@@ -596,7 +589,7 @@ execution_results = {
     "training_samples": training_count,
     "testing_samples": testing_count,
     "model_validation": "SUCCESS",
-    "s3_upload": "SKIPPED",
+    "s3_upload": "PENDING",
     "created_at": datetime.now(timezone.utc).isoformat()
 }
 
@@ -646,12 +639,12 @@ if not os.path.isdir(MODEL_PATH):
 
 model_files = []
 
-for root, dirs, files in os.walk(MODEL_PATH):
+for root_dir, dirs, files in os.walk(MODEL_PATH):
 
     for file_name in files:
 
         model_files.append(
-            os.path.join(root, file_name)
+            os.path.join(root_dir, file_name)
         )
 
 if not model_files:
@@ -661,19 +654,170 @@ if not model_files:
     )
 
 print("Spark Model Files:", len(model_files))
-
-print("\nLocal Artifact Validation: SUCCESS")
+print("Local Artifact Validation: SUCCESS")
 
 
 # ------------------------------------------------------------
-# 21. FINAL EXECUTION SUMMARY
+# 21. CHECK DAIRO STORAGE CONFIGURATION
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("21. DAIRO STORAGE CONFIGURATION")
+print("=" * 70)
+
+storage_uri = os.environ.get("DAIRO_STORAGE_URI")
+
+if not storage_uri:
+
+    raise RuntimeError(
+        "DAIRO_STORAGE_URI is not configured in the worker pod."
+    )
+
+if not storage_uri.startswith(
+    "s3://velero-backup-aws-dha/dairo-qa/"
+):
+
+    raise ValueError(
+        "Unexpected S3 location. Check DAIRO_STORAGE_URI."
+    )
+
+bucket, _, prefix = storage_uri.removeprefix(
+    "s3://"
+).partition("/")
+
+if prefix and not prefix.endswith("/"):
+    prefix += "/"
+
+S3_OUTPUT_PREFIX = prefix + "pyspark-random-forest/"
+
+print("S3 Bucket:", bucket)
+print("S3 Prefix:", S3_OUTPUT_PREFIX)
+
+
+# ------------------------------------------------------------
+# 22. INITIALIZE S3 CLIENT
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("22. INITIALIZE S3 CLIENT")
+print("=" * 70)
+
+s3 = boto3.client("s3")
+
+print("S3 Client Initialized Successfully")
+
+
+# ------------------------------------------------------------
+# 23. UPLOAD MODEL AND ARTIFACTS TO S3
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("23. UPLOADING ARTIFACTS TO S3")
+print("=" * 70)
+
+uploaded_files = []
+
+for root_dir, dirs, files in os.walk(OUTPUT_DIR):
+
+    for file_name in files:
+
+        local_path = os.path.join(
+            root_dir,
+            file_name
+        )
+
+        relative_path = os.path.relpath(
+            local_path,
+            OUTPUT_DIR
+        )
+
+        s3_key = (
+            S3_OUTPUT_PREFIX +
+            relative_path.replace(os.sep, "/")
+        )
+
+        print("\nUploading:", relative_path)
+
+        s3.upload_file(
+            local_path,
+            bucket,
+            s3_key
+        )
+
+        print("Upload Completed:", relative_path)
+
+        uploaded_files.append({
+            "file": relative_path,
+            "s3_key": s3_key,
+            "s3_uri": f"s3://{bucket}/{s3_key}",
+            "status": "UPLOADED"
+        })
+
+
+# ------------------------------------------------------------
+# 24. VERIFY S3 UPLOAD
+# ------------------------------------------------------------
+
+print("\n" + "=" * 70)
+print("24. VERIFY S3 UPLOAD")
+print("=" * 70)
+
+for item in uploaded_files:
+
+    response = s3.head_object(
+        Bucket=bucket,
+        Key=item["s3_key"]
+    )
+
+    item["size_bytes"] = response["ContentLength"]
+    item["verification"] = "SUCCESS"
+
+    print("Verified:", item["s3_uri"])
+    print("Size:", response["ContentLength"], "bytes")
+
+print("\nTotal Uploaded Files:", len(uploaded_files))
+
+
+# ------------------------------------------------------------
+# 25. UPDATE EXECUTION RESULTS
+# ------------------------------------------------------------
+
+execution_results["s3_upload"] = "SUCCESS"
+
+execution_results["uploaded_files"] = uploaded_files
+
+execution_results["s3_output_location"] = (
+    f"s3://{bucket}/{S3_OUTPUT_PREFIX}"
+)
+
+with open(RESULTS_PATH, "w") as f:
+
+    json.dump(execution_results, f, indent=4)
+
+# Upload the updated execution results.
+
+results_s3_key = (
+    S3_OUTPUT_PREFIX + "execution_results.json"
+)
+
+s3.upload_file(
+    RESULTS_PATH,
+    bucket,
+    results_s3_key
+)
+
+print("Updated Execution Results Uploaded Successfully")
+
+
+# ------------------------------------------------------------
+# 26. FINAL EXECUTION SUMMARY
 # ------------------------------------------------------------
 
 print("\n" + "=" * 70)
 print("DAIRO MLOPS PYSPARK EXECUTION SUMMARY")
 print("=" * 70)
 
-print("Environment Validation: SUCCESS")
+print("Package Validation: SUCCESS")
 print("Spark Initialization: SUCCESS")
 print("Dataset Creation: SUCCESS")
 print("Dataset Validation: SUCCESS")
@@ -683,43 +827,51 @@ print("Model Training: SUCCESS")
 print("Model Prediction: SUCCESS")
 print("Model Evaluation: SUCCESS")
 print("Confusion Matrix: SUCCESS")
-print("Predictions Saving: SUCCESS")
 print("Model Saving: SUCCESS")
 print("Model Loading: SUCCESS")
 print("Saved Model Prediction: SUCCESS")
 print("Metadata Generation: SUCCESS")
-print("Execution Results: SUCCESS")
 print("Local Artifact Validation: SUCCESS")
+print("S3 Upload: SUCCESS")
+print("S3 Artifact Verification: SUCCESS")
 
-print("S3 Upload: SKIPPED")
+print("\nAccuracy:", round(accuracy * 100, 2), "%")
+print("Precision:", round(precision, 4))
+print("Recall:", round(recall, 4))
+print("F1 Score:", round(f1_score, 4))
 
-print("\nModel Accuracy:",
-      round(accuracy * 100, 2), "%")
+print("\nS3 Output Location:")
+print(f"s3://{bucket}/{S3_OUTPUT_PREFIX}")
 
-print("\nModel Output Directory:", OUTPUT_DIR)
+print("\nUploaded Files:")
 
-print("\nGenerated Artifacts:")
+for item in uploaded_files:
 
-print("- PySpark Random Forest Model")
-print("- Model Metadata JSON")
-print("- Execution Results JSON")
-print("- Confusion Matrix CSV")
-print("- Predictions CSV")
+    print(
+        item["file"],
+        "->",
+        item["s3_uri"]
+    )
+
+print("\nTotal Uploaded Files:", len(uploaded_files))
 
 print("\n" + "=" * 70)
-print("END-TO-END PYSPARK EXECUTION COMPLETED")
+print("DAIRO PYSPARK END-TO-END EXECUTION COMPLETED")
 print("=" * 70)
 
 print(
-    "\nNote: Model artifacts are saved and validated locally. "
-    "S3 upload is excluded. "
-    "DAIRO model registration and endpoint deployment "
+    "\nModel training, evaluation, saving, loading, "
+    "S3 upload and artifact verification completed."
+)
+
+print(
+    "\nNote: DAIRO model registration and endpoint deployment "
     "are separate platform operations."
 )
 
 
 # ------------------------------------------------------------
-# 22. STOP SPARK SESSION
+# 27. STOP SPARK SESSION
 # ------------------------------------------------------------
 
 spark.stop()
