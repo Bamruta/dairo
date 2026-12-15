@@ -1,7 +1,11 @@
+
 # ============================================================
 # DAIRO MLOPS - PYSPARK END-TO-END JUPYTER NOTEBOOK
-# Model Training, Evaluation, Saving and Validation
-# S3 Upload Excluded (No Internet / boto3 Unavailable)
+# Random Forest Classification
+# Dataset: Synthetic Iris-like Dataset
+# Training, Evaluation, Saving and Model Validation
+# S3 Upload Excluded
+# No sklearn / No Internet / No boto3
 # ============================================================
 
 import os
@@ -10,6 +14,9 @@ import json
 import platform
 import importlib.util
 import csv
+import random
+import shutil
+
 from datetime import datetime, timezone
 
 print("=" * 70)
@@ -25,19 +32,19 @@ print("\n1. CHECKING REQUIRED PACKAGES")
 
 required_packages = [
     "pyspark",
-    "sklearn",
     "numpy"
 ]
 
 for package in required_packages:
+
     if importlib.util.find_spec(package) is None:
+
         raise ImportError(
             f"Required package missing: {package}"
         )
 
 import numpy as np
-
-from sklearn.datasets import load_iris
+import pyspark
 
 from pyspark.sql import SparkSession
 
@@ -46,8 +53,6 @@ from pyspark.ml.feature import VectorAssembler
 from pyspark.ml.classification import RandomForestClassifier
 from pyspark.ml.evaluation import MulticlassClassificationEvaluator
 from pyspark.ml import PipelineModel
-
-import pyspark
 
 print("All required packages are available.")
 
@@ -77,9 +82,11 @@ print("=" * 70)
 
 spark = (
     SparkSession.builder
-    .appName("DAIRO-PySpark-Iris-Training")
+    .appName("DAIRO-PySpark-RandomForest-Training")
     .getOrCreate()
 )
+
+spark.sparkContext.setLogLevel("WARN")
 
 print("Spark Session Created Successfully")
 print("Spark Version:", spark.version)
@@ -101,7 +108,7 @@ OUTPUT_DIR = "/tmp/pyspark-model-output"
 
 MODEL_PATH = os.path.join(
     OUTPUT_DIR,
-    "pyspark_iris_random_forest"
+    "pyspark_random_forest_model"
 )
 
 METADATA_PATH = os.path.join(
@@ -124,45 +131,93 @@ PREDICTIONS_PATH = os.path.join(
     "predictions.csv"
 )
 
+if os.path.exists(OUTPUT_DIR):
+    shutil.rmtree(OUTPUT_DIR)
+
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 print("Output Directory:", OUTPUT_DIR)
 
 
 # ------------------------------------------------------------
-# 5. LOAD IRIS DATASET
+# 5. CREATE SYNTHETIC IRIS-LIKE DATASET
 # ------------------------------------------------------------
 
 print("\n" + "=" * 70)
-print("5. DATASET LOADING")
+print("5. DATASET CREATION")
 print("=" * 70)
 
-iris = load_iris()
+random.seed(42)
 
-feature_names = list(iris.feature_names)
-class_names = iris.target_names.tolist()
+feature_names = [
+    "sepal_length",
+    "sepal_width",
+    "petal_length",
+    "petal_width"
+]
 
-print("Dataset: Iris")
-print("Total Samples:", len(iris.data))
-print("Total Features:", len(feature_names))
-print("Target Classes:", class_names)
+class_names = [
+    "setosa",
+    "versicolor",
+    "virginica"
+]
+
+# Approximate feature distributions for three classes.
+# This is synthetic data, not the original Iris dataset.
+
+class_parameters = [
+    {
+        "means": [5.0, 3.4, 1.5, 0.2],
+        "std":   [0.25, 0.20, 0.15, 0.08]
+    },
+    {
+        "means": [5.9, 2.8, 4.3, 1.3],
+        "std":   [0.35, 0.25, 0.35, 0.15]
+    },
+    {
+        "means": [6.5, 3.0, 5.5, 2.0],
+        "std":   [0.35, 0.25, 0.35, 0.20]
+    }
+]
 
 records = []
 
-for features, target in zip(iris.data, iris.target):
-    records.append(
-        tuple(float(x) for x in features)
-        + (float(target),)
-    )
+for class_index, params in enumerate(class_parameters):
+
+    for _ in range(100):
+
+        features = []
+
+        for mean, std in zip(
+            params["means"],
+            params["std"]
+        ):
+
+            value = random.gauss(mean, std)
+
+            features.append(float(value))
+
+        records.append(
+            tuple(features) + (float(class_index),)
+        )
 
 columns = feature_names + ["label"]
 
-df = spark.createDataFrame(records, columns)
+random.shuffle(records)
+
+df = spark.createDataFrame(
+    records,
+    columns
+)
+
+print("Dataset Created Successfully")
+print("Dataset Name: Synthetic Iris-like Dataset")
+print("Total Samples:", df.count())
+print("Total Features:", len(feature_names))
+print("Target Classes:", class_names)
 
 print("\nDataset Preview:")
-df.show(5, truncate=False)
-
-print("Total Records:", df.count())
+df.show(10, truncate=False)
 
 
 # ------------------------------------------------------------
@@ -176,11 +231,25 @@ print("=" * 70)
 print("Dataset Schema:")
 df.printSchema()
 
-print("Dataset Statistics:")
+print("\nDataset Statistics:")
 df.describe().show()
 
-print("Class Distribution:")
-df.groupBy("label").count().orderBy("label").show()
+print("\nClass Distribution:")
+
+df.groupBy("label") \
+    .count() \
+    .orderBy("label") \
+    .show()
+
+print("\nChecking Null Values:")
+
+for column_name in df.columns:
+
+    null_count = df.filter(
+        df[column_name].isNull()
+    ).count()
+
+    print(column_name, ":", null_count)
 
 
 # ------------------------------------------------------------
@@ -198,6 +267,7 @@ assembler = VectorAssembler(
 
 print("Input Features:", feature_names)
 print("Output Feature Column: features")
+print("Feature Engineering: SUCCESS")
 
 
 # ------------------------------------------------------------
@@ -221,7 +291,7 @@ print("Testing Samples:", testing_count)
 
 
 # ------------------------------------------------------------
-# 9. RANDOM FOREST CLASSIFIER
+# 9. RANDOM FOREST MODEL CONFIGURATION
 # ------------------------------------------------------------
 
 print("\n" + "=" * 70)
@@ -237,9 +307,11 @@ rf = RandomForestClassifier(
     seed=42
 )
 
-print("Algorithm: PySpark Random Forest")
+print("Algorithm: Random Forest Classifier")
+print("Framework: PySpark MLlib")
 print("Number of Trees: 100")
 print("Maximum Depth: 5")
+print("Random Seed: 42")
 
 
 # ------------------------------------------------------------
@@ -276,7 +348,7 @@ predictions.select(
     "label",
     "prediction",
     "probability"
-).show(10, truncate=False)
+).show(20, truncate=False)
 
 
 # ------------------------------------------------------------
@@ -287,35 +359,24 @@ print("\n" + "=" * 70)
 print("12. MODEL EVALUATION")
 print("=" * 70)
 
-evaluator = MulticlassClassificationEvaluator(
-    labelCol="label",
-    predictionCol="prediction",
-    metricName="accuracy"
-)
+def evaluate_model(metric_name):
 
-accuracy = evaluator.evaluate(predictions)
+    evaluator = MulticlassClassificationEvaluator(
+        labelCol="label",
+        predictionCol="prediction",
+        metricName=metric_name
+    )
 
-precision_evaluator = MulticlassClassificationEvaluator(
-    labelCol="label",
-    predictionCol="prediction",
-    metricName="weightedPrecision"
-)
+    return evaluator.evaluate(predictions)
 
-recall_evaluator = MulticlassClassificationEvaluator(
-    labelCol="label",
-    predictionCol="prediction",
-    metricName="weightedRecall"
-)
 
-f1_evaluator = MulticlassClassificationEvaluator(
-    labelCol="label",
-    predictionCol="prediction",
-    metricName="f1"
-)
+accuracy = evaluate_model("accuracy")
 
-precision = precision_evaluator.evaluate(predictions)
-recall = recall_evaluator.evaluate(predictions)
-f1_score = f1_evaluator.evaluate(predictions)
+precision = evaluate_model("weightedPrecision")
+
+recall = evaluate_model("weightedRecall")
+
+f1_score = evaluate_model("f1")
 
 print("Accuracy:", round(accuracy * 100, 2), "%")
 print("Weighted Precision:", round(precision, 4))
@@ -345,16 +406,25 @@ matrix = [
 ]
 
 for row in confusion_rows:
+
     actual = int(row["label"])
+
     predicted = int(row["prediction"])
+
     matrix[actual][predicted] = int(row["count"])
 
 print("Actual vs Predicted:")
 
 for i, class_name in enumerate(class_names):
+
     print(class_name, matrix[i])
 
-with open(CONFUSION_MATRIX_PATH, "w", newline="") as f:
+with open(
+    CONFUSION_MATRIX_PATH,
+    "w",
+    newline=""
+) as f:
+
     writer = csv.writer(f)
 
     writer.writerow(
@@ -362,12 +432,12 @@ with open(CONFUSION_MATRIX_PATH, "w", newline="") as f:
     )
 
     for i, class_name in enumerate(class_names):
+
         writer.writerow(
             [class_name] + matrix[i]
         )
 
-print("Confusion Matrix Saved:",
-      CONFUSION_MATRIX_PATH)
+print("Confusion Matrix Saved:", CONFUSION_MATRIX_PATH)
 
 
 # ------------------------------------------------------------
@@ -383,7 +453,12 @@ prediction_rows = predictions.select(
     "prediction"
 ).collect()
 
-with open(PREDICTIONS_PATH, "w", newline="") as f:
+with open(
+    PREDICTIONS_PATH,
+    "w",
+    newline=""
+) as f:
+
     writer = csv.writer(f)
 
     writer.writerow([
@@ -392,6 +467,7 @@ with open(PREDICTIONS_PATH, "w", newline="") as f:
     ])
 
     for row in prediction_rows:
+
         writer.writerow([
             int(row["label"]),
             int(row["prediction"])
@@ -423,13 +499,15 @@ print("16. SAVE MODEL METADATA")
 print("=" * 70)
 
 metadata = {
-    "model_name": "dairo-pyspark-iris-model",
+    "model_name": "dairo-pyspark-random-forest",
     "algorithm": "RandomForestClassifier",
-    "framework": "PySpark",
+    "framework": "PySpark MLlib",
     "framework_version": pyspark.__version__,
     "spark_version": spark.version,
     "model_format": "Spark ML PipelineModel",
-    "dataset": "Iris",
+    "dataset": "Synthetic Iris-like Dataset",
+    "dataset_type": "Synthetic",
+    "total_samples": len(records),
     "training_samples": training_count,
     "testing_samples": testing_count,
     "features": feature_names,
@@ -444,6 +522,7 @@ metadata = {
 }
 
 with open(METADATA_PATH, "w") as f:
+
     json.dump(metadata, f, indent=4)
 
 print("Metadata Saved:", METADATA_PATH)
@@ -491,6 +570,7 @@ predicted_class = class_names[predicted_class_index]
 print("Input Sample:", sample.first())
 print("Predicted Class:", predicted_class)
 print("Prediction Index:", predicted_class_index)
+print("Prediction Probability:", result["probability"])
 print("Saved Model Validation: SUCCESS")
 
 
@@ -504,9 +584,13 @@ print("=" * 70)
 
 execution_results = {
     "status": "SUCCESS",
-    "model_name": "dairo-pyspark-iris-model",
+    "model_name": "dairo-pyspark-random-forest",
+    "algorithm": "RandomForestClassifier",
     "framework": "PySpark",
     "accuracy": float(accuracy),
+    "precision": float(precision),
+    "recall": float(recall),
+    "f1_score": float(f1_score),
     "predicted_sample": predicted_class,
     "model_path": MODEL_PATH,
     "training_samples": training_count,
@@ -517,6 +601,7 @@ execution_results = {
 }
 
 with open(RESULTS_PATH, "w") as f:
+
     json.dump(execution_results, f, indent=4)
 
 print("Execution Results Saved:", RESULTS_PATH)
@@ -538,7 +623,9 @@ expected_files = [
 ]
 
 for file_path in expected_files:
+
     if not os.path.isfile(file_path):
+
         raise FileNotFoundError(
             f"Missing artifact: {file_path}"
         )
@@ -552,6 +639,7 @@ for file_path in expected_files:
     )
 
 if not os.path.isdir(MODEL_PATH):
+
     raise FileNotFoundError(
         "Saved Spark model directory not found."
     )
@@ -559,18 +647,20 @@ if not os.path.isdir(MODEL_PATH):
 model_files = []
 
 for root, dirs, files in os.walk(MODEL_PATH):
+
     for file_name in files:
+
         model_files.append(
             os.path.join(root, file_name)
         )
 
 if not model_files:
-    raise RuntimeError("Saved Spark model directory is empty.")
+
+    raise RuntimeError(
+        "Saved Spark model directory is empty."
+    )
 
 print("Spark Model Files:", len(model_files))
-
-for path in model_files:
-    print("Model Artifact:", path)
 
 print("\nLocal Artifact Validation: SUCCESS")
 
@@ -585,13 +675,15 @@ print("=" * 70)
 
 print("Environment Validation: SUCCESS")
 print("Spark Initialization: SUCCESS")
-print("Dataset Loading: SUCCESS")
+print("Dataset Creation: SUCCESS")
+print("Dataset Validation: SUCCESS")
 print("Feature Engineering: SUCCESS")
 print("Train/Test Split: SUCCESS")
 print("Model Training: SUCCESS")
 print("Model Prediction: SUCCESS")
 print("Model Evaluation: SUCCESS")
-print("Confusion Matrix Generation: SUCCESS")
+print("Confusion Matrix: SUCCESS")
+print("Predictions Saving: SUCCESS")
 print("Model Saving: SUCCESS")
 print("Model Loading: SUCCESS")
 print("Saved Model Prediction: SUCCESS")
@@ -599,7 +691,7 @@ print("Metadata Generation: SUCCESS")
 print("Execution Results: SUCCESS")
 print("Local Artifact Validation: SUCCESS")
 
-print("S3 Upload: SKIPPED - boto3 unavailable")
+print("S3 Upload: SKIPPED")
 
 print("\nModel Accuracy:",
       round(accuracy * 100, 2), "%")
@@ -607,6 +699,7 @@ print("\nModel Accuracy:",
 print("\nModel Output Directory:", OUTPUT_DIR)
 
 print("\nGenerated Artifacts:")
+
 print("- PySpark Random Forest Model")
 print("- Model Metadata JSON")
 print("- Execution Results JSON")
@@ -619,8 +712,17 @@ print("=" * 70)
 
 print(
     "\nNote: Model artifacts are saved and validated locally. "
-    "S3 upload is skipped because boto3 is unavailable "
-    "and the notebook has no internet connectivity. "
-    "DAIRO Training Job creation, model registration "
-    "and endpoint deployment are separate platform operations."
+    "S3 upload is excluded. "
+    "DAIRO model registration and endpoint deployment "
+    "are separate platform operations."
 )
+
+
+# ------------------------------------------------------------
+# 22. STOP SPARK SESSION
+# ------------------------------------------------------------
+
+spark.stop()
+
+print("\nSpark Session Stopped Successfully.")
+print("NOTEBOOK EXECUTION FINISHED.")
