@@ -1,880 +1,717 @@
 
 # ============================================================
-# DAIRO MLOPS - PYSPARK END-TO-END EXECUTION
-# Random Forest Classification
-# Dataset: Synthetic Iris-like Dataset
-# Model Training, Evaluation, Saving, Loading and S3 Upload
+# DAIRO MLOPS - PYSPARK END-TO-END PROJECT
+# CUSTOMER SEGMENTATION USING K-MEANS
+#
+# Python       : 3.13 compatible
+# PySpark      : 4.2.0
+# Algorithm    : K-Means (K=3)
+# S3 Upload    : boto3
+#
+# NOTE:
+# This code does NOT use Spark S3A.
+# It saves artifacts locally and uploads them using boto3.
 # ============================================================
 
 import os
 import sys
 import json
-import platform
-import importlib.util
-import csv
 import random
+import platform
 import shutil
+from datetime import datetime
 
-from datetime import datetime, timezone
-
-print("=" * 70)
-print("DAIRO MLOPS - PYSPARK END-TO-END EXECUTION")
-print("=" * 70)
-
-
-# ------------------------------------------------------------
-# 1. CHECK REQUIRED PACKAGES
-# ------------------------------------------------------------
-
-print("\n1. CHECKING REQUIRED PACKAGES")
-
-required_packages = [
-    "pyspark",
-    "numpy",
-    "boto3"
-]
-
-for package in required_packages:
-
-    if importlib.util.find_spec(package) is None:
-
-        raise ImportError(
-            f"Required package missing: {package}"
-        )
-
-import numpy as np
-import pyspark
 import boto3
+from botocore.exceptions import ClientError, NoCredentialsError
 
 from pyspark.sql import SparkSession
-
-from pyspark.ml import Pipeline
-from pyspark.ml.feature import VectorAssembler
-from pyspark.ml.classification import RandomForestClassifier
-from pyspark.ml.evaluation import MulticlassClassificationEvaluator
-from pyspark.ml import PipelineModel
-
-print("All required packages are available.")
+from pyspark.sql.functions import col, count, avg
+from pyspark.ml.feature import VectorAssembler, StandardScaler
+from pyspark.ml.clustering import KMeans
+from pyspark.ml.evaluation import ClusteringEvaluator
 
 
-# ------------------------------------------------------------
-# 2. SYSTEM INFORMATION
-# ------------------------------------------------------------
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
 
-print("\n" + "=" * 70)
-print("2. SYSTEM INFORMATION")
-print("=" * 70)
+S3_BUCKET = "velero-backup-aws-dha"
 
-print("Python Version:", sys.version)
-print("Operating System:", platform.platform())
-print("Python Executable:", sys.executable)
-print("PySpark Version:", pyspark.__version__)
-print("NumPy Version:", np.__version__)
-print("Boto3 Version:", boto3.__version__)
+S3_PREFIX = (
+    "dairo-qa/896273f9-6e5d-4d58-9258-1f9613d04c18/"
+    "pyspark-endtoend/"
+)
+
+S3_OUTPUT_PATH = f"s3://{S3_BUCKET}/{S3_PREFIX}"
+
+K_VALUE = 3
+RANDOM_SEED = 42
+
+TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+LOCAL_BASE = f"/tmp/pyspark-endtoend-{TIMESTAMP}"
+
+DATASET_DIR = os.path.join(LOCAL_BASE, "dataset")
+PREDICTIONS_DIR = os.path.join(LOCAL_BASE, "predictions")
+MODELS_DIR = os.path.join(LOCAL_BASE, "models")
+METADATA_DIR = os.path.join(LOCAL_BASE, "metadata")
+
+KMEANS_MODEL_PATH = os.path.join(MODELS_DIR, "kmeans_model")
+SCALER_MODEL_PATH = os.path.join(MODELS_DIR, "scaler_model")
+
+for directory in [
+    DATASET_DIR,
+    PREDICTIONS_DIR,
+    MODELS_DIR,
+    METADATA_DIR
+]:
+    os.makedirs(directory, exist_ok=True)
+
+print("=" * 65)
+print("DAIRO MLOPS - PYSPARK K-MEANS CUSTOMER SEGMENTATION")
+print("=" * 65)
+
+print("Python version:", sys.version)
+print("Platform:", platform.platform())
+print("S3 destination:", S3_OUTPUT_PATH)
 
 
-# ------------------------------------------------------------
-# 3. INITIALIZE SPARK SESSION
-# ------------------------------------------------------------
+# ============================================================
+# 2. CHECK PYSPARK
+# ============================================================
 
-print("\n" + "=" * 70)
-print("3. SPARK INITIALIZATION")
-print("=" * 70)
+print("\nSTEP 1: Checking PySpark")
+
+try:
+    import pyspark
+
+    print("PySpark version:", pyspark.__version__)
+
+except Exception as error:
+    raise RuntimeError(
+        f"PySpark is not available: {error}"
+    )
+
+
+# ============================================================
+# 3. CHECK BOTO3 AND AWS CREDENTIALS
+# ============================================================
+
+print("\nSTEP 2: Checking AWS S3 connectivity")
+
+try:
+    aws_session = boto3.Session()
+    aws_credentials = aws_session.get_credentials()
+
+    if aws_credentials is None:
+        raise RuntimeError(
+            "AWS credentials not found. Configure an IAM role "
+            "or AWS credentials for this notebook."
+        )
+
+    s3_client = aws_session.client("s3")
+
+    # Check bucket access
+    s3_client.head_bucket(Bucket=S3_BUCKET)
+
+    print("AWS credentials: Available")
+    print("S3 bucket access: Successful")
+    print("Bucket:", S3_BUCKET)
+
+except Exception as error:
+    raise RuntimeError(
+        "S3 pre-check failed. Check the notebook's AWS IAM role "
+        "and S3 permissions. Details: " + str(error)
+    )
+
+
+# ============================================================
+# 4. CREATE SPARK SESSION
+# ============================================================
+
+print("\nSTEP 3: Starting Spark session")
 
 spark = (
     SparkSession.builder
-    .appName("DAIRO-PySpark-RandomForest-Training")
+    .appName("DAIRO-KMeans-Customer-Segmentation")
     .getOrCreate()
 )
 
 spark.sparkContext.setLogLevel("WARN")
 
-print("Spark Session Created Successfully")
-print("Spark Version:", spark.version)
-print("Spark Application ID:",
-      spark.sparkContext.applicationId)
-print("Spark Master:",
-      spark.sparkContext.master)
+print("Spark version:", spark.version)
+print("Spark application:", spark.sparkContext.appName)
 
 
-# ------------------------------------------------------------
-# 4. CREATE OUTPUT DIRECTORY
-# ------------------------------------------------------------
+# ============================================================
+# 5. GENERATE SAMPLE CUSTOMER DATASET
+# ============================================================
 
-print("\n" + "=" * 70)
-print("4. CREATE MODEL OUTPUT DIRECTORY")
-print("=" * 70)
+print("\nSTEP 4: Generating customer dataset")
 
-OUTPUT_DIR = "/tmp/pyspark-model-output"
+random.seed(RANDOM_SEED)
 
-MODEL_PATH = os.path.join(
-    OUTPUT_DIR,
-    "pyspark_random_forest_model"
-)
+customers = []
 
-METADATA_PATH = os.path.join(
-    OUTPUT_DIR,
-    "model_metadata.json"
-)
+# Three sample customer profiles.
+# These are illustrative synthetic data, not real customers.
 
-RESULTS_PATH = os.path.join(
-    OUTPUT_DIR,
-    "execution_results.json"
-)
+for i in range(1, 301):
 
-CONFUSION_MATRIX_PATH = os.path.join(
-    OUTPUT_DIR,
-    "confusion_matrix.csv"
-)
+    if i <= 100:
+        # Group A: Lower income, lower spending
+        age = random.randint(20, 40)
+        annual_income = random.randint(15000, 35000)
+        spending_score = random.randint(10, 35)
 
-PREDICTIONS_PATH = os.path.join(
-    OUTPUT_DIR,
-    "predictions.csv"
-)
+    elif i <= 200:
+        # Group B: Higher income, higher spending
+        age = random.randint(25, 50)
+        annual_income = random.randint(65000, 100000)
+        spending_score = random.randint(65, 100)
 
-if os.path.exists(OUTPUT_DIR):
-    shutil.rmtree(OUTPUT_DIR)
+    else:
+        # Group C: Moderate income and spending
+        age = random.randint(30, 60)
+        annual_income = random.randint(35000, 65000)
+        spending_score = random.randint(35, 65)
 
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+    customers.append((
+        i,
+        age,
+        annual_income,
+        spending_score
+    ))
 
-print("Output Directory:", OUTPUT_DIR)
-
-
-# ------------------------------------------------------------
-# 5. CREATE SYNTHETIC IRIS-LIKE DATASET
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("5. DATASET CREATION")
-print("=" * 70)
-
-random.seed(42)
-
-feature_names = [
-    "sepal_length",
-    "sepal_width",
-    "petal_length",
-    "petal_width"
+customer_columns = [
+    "customer_id",
+    "age",
+    "annual_income",
+    "spending_score"
 ]
 
-class_names = [
-    "setosa",
-    "versicolor",
-    "virginica"
-]
-
-class_parameters = [
-    {
-        "means": [5.0, 3.4, 1.5, 0.2],
-        "std": [0.25, 0.20, 0.15, 0.08]
-    },
-    {
-        "means": [5.9, 2.8, 4.3, 1.3],
-        "std": [0.35, 0.25, 0.35, 0.15]
-    },
-    {
-        "means": [6.5, 3.0, 5.5, 2.0],
-        "std": [0.35, 0.25, 0.35, 0.20]
-    }
-]
-
-records = []
-
-for class_index, params in enumerate(class_parameters):
-
-    for _ in range(100):
-
-        features = []
-
-        for mean, std in zip(
-            params["means"],
-            params["std"]
-        ):
-
-            value = random.gauss(mean, std)
-
-            features.append(float(value))
-
-        records.append(
-            tuple(features) + (float(class_index),)
-        )
-
-random.shuffle(records)
-
-columns = feature_names + ["label"]
-
-df = spark.createDataFrame(
-    records,
-    columns
+customer_df = spark.createDataFrame(
+    customers,
+    customer_columns
 )
 
-print("Dataset Created Successfully")
-print("Dataset: Synthetic Iris-like Dataset")
-print("Total Samples:", df.count())
-print("Total Features:", len(feature_names))
-print("Target Classes:", class_names)
+print("Total customers:", customer_df.count())
 
-print("\nDataset Preview:")
-df.show(10, truncate=False)
+customer_df.show(10, truncate=False)
 
 
-# ------------------------------------------------------------
+# ============================================================
 # 6. DATASET VALIDATION
-# ------------------------------------------------------------
+# ============================================================
 
-print("\n" + "=" * 70)
-print("6. DATASET VALIDATION")
-print("=" * 70)
+print("\nSTEP 5: Validating dataset")
 
-print("Dataset Schema:")
-df.printSchema()
+customer_df.printSchema()
 
-print("\nDataset Statistics:")
-df.describe().show()
+print("Dataset statistics:")
 
-print("\nClass Distribution:")
+customer_df.describe(
+    "age",
+    "annual_income",
+    "spending_score"
+).show()
 
-df.groupBy("label") \
-    .count() \
-    .orderBy("label") \
-    .show()
+null_counts = {
+    field: customer_df.filter(col(field).isNull()).count()
+    for field in customer_columns
+}
 
-print("\nChecking Null Values:")
+print("Null values:", null_counts)
 
-for column_name in df.columns:
-
-    null_count = df.filter(
-        df[column_name].isNull()
-    ).count()
-
-    print(column_name, ":", null_count)
+if any(value > 0 for value in null_counts.values()):
+    raise ValueError("Dataset contains null values.")
 
 
-# ------------------------------------------------------------
+# ============================================================
 # 7. FEATURE ENGINEERING
-# ------------------------------------------------------------
+# ============================================================
 
-print("\n" + "=" * 70)
-print("7. FEATURE ENGINEERING")
-print("=" * 70)
+print("\nSTEP 6: Preparing customer features")
+
+feature_columns = [
+    "age",
+    "annual_income",
+    "spending_score"
+]
 
 assembler = VectorAssembler(
-    inputCols=feature_names,
-    outputCol="features"
+    inputCols=feature_columns,
+    outputCol="raw_features"
 )
 
-print("Input Features:", feature_names)
-print("Output Feature Column: features")
+assembled_df = assembler.transform(customer_df)
+
+print("Feature vector created successfully")
+
+assembled_df.select(
+    "customer_id",
+    "raw_features"
+).show(5, truncate=False)
 
 
-# ------------------------------------------------------------
-# 8. TRAIN TEST SPLIT
-# ------------------------------------------------------------
+# ============================================================
+# 8. FEATURE SCALING
+# ============================================================
 
-print("\n" + "=" * 70)
-print("8. TRAIN TEST SPLIT")
-print("=" * 70)
+print("\nSTEP 7: Scaling features")
 
-training_data, testing_data = df.randomSplit(
-    [0.80, 0.20],
-    seed=42
+scaler = StandardScaler(
+    inputCol="raw_features",
+    outputCol="features",
+    withStd=True,
+    withMean=True
 )
 
-training_count = training_data.count()
-testing_count = testing_data.count()
+scaler_model = scaler.fit(assembled_df)
 
-print("Training Samples:", training_count)
-print("Testing Samples:", testing_count)
+scaled_df = scaler_model.transform(assembled_df)
+
+print("Feature scaling completed")
+
+scaled_df.select(
+    "customer_id",
+    "features"
+).show(5, truncate=False)
 
 
-# ------------------------------------------------------------
-# 9. RANDOM FOREST MODEL CONFIGURATION
-# ------------------------------------------------------------
+# ============================================================
+# 9. TRAIN K-MEANS MODEL
+# ============================================================
 
-print("\n" + "=" * 70)
-print("9. MODEL CONFIGURATION")
-print("=" * 70)
+print("\nSTEP 8: Training K-Means model")
 
-rf = RandomForestClassifier(
-    labelCol="label",
+kmeans = KMeans(
     featuresCol="features",
     predictionCol="prediction",
-    numTrees=100,
-    maxDepth=5,
-    seed=42
+    k=K_VALUE,
+    seed=RANDOM_SEED,
+    maxIter=100,
+    tol=0.0001,
+    initMode="k-means||"
 )
 
-print("Algorithm: Random Forest Classifier")
-print("Framework: PySpark MLlib")
-print("Number of Trees: 100")
-print("Maximum Depth: 5")
-print("Random Seed: 42")
+kmeans_model = kmeans.fit(scaled_df)
+
+print("K-Means training completed")
+
+print("Number of clusters:", kmeans_model.getK())
+
+print("Cluster centers:")
+
+for index, center in enumerate(kmeans_model.clusterCenters()):
+    print(f"Cluster {index}: {center}")
 
 
-# ------------------------------------------------------------
-# 10. MODEL TRAINING
-# ------------------------------------------------------------
+# ============================================================
+# 10. GENERATE PREDICTIONS
+# ============================================================
 
-print("\n" + "=" * 70)
-print("10. MODEL TRAINING")
-print("=" * 70)
+print("\nSTEP 9: Generating customer segments")
 
-pipeline = Pipeline(
-    stages=[
-        assembler,
-        rf
-    ]
-)
+predictions_df = kmeans_model.transform(scaled_df)
 
-model = pipeline.fit(training_data)
+print("Predictions generated successfully")
 
-print("Model Training Completed Successfully!")
-
-
-# ------------------------------------------------------------
-# 11. MODEL PREDICTION
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("11. MODEL PREDICTION")
-print("=" * 70)
-
-predictions = model.transform(testing_data)
-
-predictions.select(
-    "label",
-    "prediction",
-    "probability"
+predictions_df.select(
+    "customer_id",
+    "age",
+    "annual_income",
+    "spending_score",
+    "prediction"
 ).show(20, truncate=False)
 
 
-# ------------------------------------------------------------
-# 12. MODEL EVALUATION
-# ------------------------------------------------------------
+# ============================================================
+# 11. CLUSTER ANALYSIS
+# ============================================================
 
-print("\n" + "=" * 70)
-print("12. MODEL EVALUATION")
-print("=" * 70)
+print("\nSTEP 10: Analyzing customer clusters")
 
-def evaluate_model(metric_name):
-
-    evaluator = MulticlassClassificationEvaluator(
-        labelCol="label",
-        predictionCol="prediction",
-        metricName=metric_name
+cluster_summary = (
+    predictions_df
+    .groupBy("prediction")
+    .agg(
+        count("*").alias("customer_count"),
+        avg("age").alias("average_age"),
+        avg("annual_income").alias("average_income"),
+        avg("spending_score").alias("average_spending_score")
     )
-
-    return evaluator.evaluate(predictions)
-
-
-accuracy = evaluate_model("accuracy")
-precision = evaluate_model("weightedPrecision")
-recall = evaluate_model("weightedRecall")
-f1_score = evaluate_model("f1")
-
-print("Accuracy:", round(accuracy * 100, 2), "%")
-print("Weighted Precision:", round(precision, 4))
-print("Weighted Recall:", round(recall, 4))
-print("F1 Score:", round(f1_score, 4))
-
-
-# ------------------------------------------------------------
-# 13. CONFUSION MATRIX
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("13. CONFUSION MATRIX")
-print("=" * 70)
-
-confusion_rows = (
-    predictions
-    .groupBy("label", "prediction")
-    .count()
-    .orderBy("label", "prediction")
-    .collect()
+    .orderBy("prediction")
 )
 
-matrix = [
-    [0 for _ in class_names]
-    for _ in class_names
-]
+cluster_summary.show(truncate=False)
 
-for row in confusion_rows:
+# Create descriptive labels based on average spending.
+# K-Means cluster IDs themselves have no fixed business meaning.
 
-    actual = int(row["label"])
-    predicted = int(row["prediction"])
+cluster_rows = cluster_summary.collect()
 
-    matrix[actual][predicted] = int(row["count"])
+spending_order = sorted(
+    cluster_rows,
+    key=lambda row: row["average_spending_score"]
+)
 
-print("Actual vs Predicted:")
+segment_labels = {}
 
-for i, class_name in enumerate(class_names):
-
-    print(class_name, matrix[i])
-
-with open(
-    CONFUSION_MATRIX_PATH,
-    "w",
-    newline=""
-) as f:
-
-    writer = csv.writer(f)
-
-    writer.writerow(
-        ["Actual/Predicted"] + class_names
-    )
-
-    for i, class_name in enumerate(class_names):
-
-        writer.writerow(
-            [class_name] + matrix[i]
+if len(spending_order) == 3:
+    segment_labels[spending_order[0]["prediction"]] = "Low Spending"
+    segment_labels[spending_order[1]["prediction"]] = "Medium Spending"
+    segment_labels[spending_order[2]["prediction"]] = "High Spending"
+else:
+    for row in spending_order:
+        segment_labels[row["prediction"]] = (
+            f"Segment {row['prediction']}"
         )
 
-print("Confusion Matrix Saved:", CONFUSION_MATRIX_PATH)
+from pyspark.sql.functions import udf
+from pyspark.sql.types import StringType
 
-
-# ------------------------------------------------------------
-# 14. SAVE PREDICTIONS
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("14. SAVE PREDICTIONS")
-print("=" * 70)
-
-prediction_rows = predictions.select(
-    "label",
-    "prediction"
-).collect()
-
-with open(
-    PREDICTIONS_PATH,
-    "w",
-    newline=""
-) as f:
-
-    writer = csv.writer(f)
-
-    writer.writerow([
-        "actual_label",
-        "predicted_label"
-    ])
-
-    for row in prediction_rows:
-
-        writer.writerow([
-            int(row["label"]),
-            int(row["prediction"])
-        ])
-
-print("Predictions Saved:", PREDICTIONS_PATH)
-
-
-# ------------------------------------------------------------
-# 15. SAVE TRAINED MODEL
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("15. SAVE TRAINED MODEL")
-print("=" * 70)
-
-model.write().overwrite().save(MODEL_PATH)
-
-print("Model Saved Successfully!")
-print("Model Location:", MODEL_PATH)
-
-
-# ------------------------------------------------------------
-# 16. SAVE MODEL METADATA
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("16. SAVE MODEL METADATA")
-print("=" * 70)
-
-metadata = {
-    "model_name": "dairo-pyspark-random-forest",
-    "algorithm": "RandomForestClassifier",
-    "framework": "PySpark MLlib",
-    "framework_version": pyspark.__version__,
-    "spark_version": spark.version,
-    "model_format": "Spark ML PipelineModel",
-    "dataset": "Synthetic Iris-like Dataset",
-    "dataset_type": "Synthetic",
-    "total_samples": len(records),
-    "training_samples": training_count,
-    "testing_samples": testing_count,
-    "features": feature_names,
-    "classes": class_names,
-    "num_trees": 100,
-    "max_depth": 5,
-    "accuracy": float(accuracy),
-    "precision": float(precision),
-    "recall": float(recall),
-    "f1_score": float(f1_score),
-    "created_at": datetime.now(timezone.utc).isoformat()
-}
-
-with open(METADATA_PATH, "w") as f:
-
-    json.dump(metadata, f, indent=4)
-
-print("Metadata Saved:", METADATA_PATH)
-
-
-# ------------------------------------------------------------
-# 17. LOAD SAVED MODEL
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("17. LOAD SAVED MODEL")
-print("=" * 70)
-
-loaded_model = PipelineModel.load(MODEL_PATH)
-
-print("Saved Model Loaded Successfully!")
-
-
-# ------------------------------------------------------------
-# 18. VALIDATE SAVED MODEL PREDICTION
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("18. SAVED MODEL VALIDATION")
-print("=" * 70)
-
-sample = spark.createDataFrame(
-    [
-        (5.1, 3.5, 1.4, 0.2)
-    ],
-    feature_names
+label_udf = udf(
+    lambda cluster_id: segment_labels.get(
+        cluster_id,
+        "Unknown"
+    ),
+    StringType()
 )
 
-sample_prediction = loaded_model.transform(sample)
+final_predictions_df = predictions_df.withColumn(
+    "customer_segment",
+    label_udf(col("prediction"))
+)
 
-result = sample_prediction.select(
+print("Customer segment labels:")
+
+final_predictions_df.select(
+    "customer_id",
+    "age",
+    "annual_income",
+    "spending_score",
     "prediction",
-    "probability"
-).first()
-
-predicted_class_index = int(result["prediction"])
-
-predicted_class = class_names[predicted_class_index]
-
-print("Input Sample:", sample.first())
-print("Predicted Class:", predicted_class)
-print("Prediction Index:", predicted_class_index)
-print("Prediction Probability:", result["probability"])
-print("Saved Model Validation: SUCCESS")
+    "customer_segment"
+).show(20, truncate=False)
 
 
-# ------------------------------------------------------------
-# 19. SAVE EXECUTION RESULTS
-# ------------------------------------------------------------
+# ============================================================
+# 12. MODEL EVALUATION
+# ============================================================
 
-print("\n" + "=" * 70)
-print("19. SAVE EXECUTION RESULTS")
-print("=" * 70)
+print("\nSTEP 11: Evaluating K-Means model")
 
-execution_results = {
-    "status": "SUCCESS",
-    "model_name": "dairo-pyspark-random-forest",
-    "algorithm": "RandomForestClassifier",
-    "framework": "PySpark",
-    "accuracy": float(accuracy),
-    "precision": float(precision),
-    "recall": float(recall),
-    "f1_score": float(f1_score),
-    "predicted_sample": predicted_class,
-    "model_path": MODEL_PATH,
-    "training_samples": training_count,
-    "testing_samples": testing_count,
-    "model_validation": "SUCCESS",
-    "s3_upload": "PENDING",
-    "created_at": datetime.now(timezone.utc).isoformat()
+evaluator = ClusteringEvaluator(
+    featuresCol="features",
+    predictionCol="prediction",
+    metricName="silhouette",
+    distanceMeasure="squaredEuclidean"
+)
+
+silhouette_score = evaluator.evaluate(predictions_df)
+
+print("Silhouette score:", silhouette_score)
+
+print(
+    "Interpretation: A higher silhouette score generally "
+    "indicates better-separated clusters."
+)
+
+
+# ============================================================
+# 13. SAVE DATASET LOCALLY
+# ============================================================
+
+print("\nSTEP 12: Saving original dataset")
+
+dataset_output = os.path.join(
+    DATASET_DIR,
+    "customers.csv"
+)
+
+(
+    customer_df
+    .coalesce(1)
+    .write
+    .mode("overwrite")
+    .option("header", True)
+    .csv(dataset_output)
+)
+
+print("Dataset saved:", dataset_output)
+
+
+# ============================================================
+# 14. SAVE PREDICTIONS LOCALLY
+# ============================================================
+
+print("\nSTEP 13: Saving customer predictions")
+
+predictions_output = os.path.join(
+    PREDICTIONS_DIR,
+    "customer_segments.csv"
+)
+
+(
+    final_predictions_df.select(
+        "customer_id",
+        "age",
+        "annual_income",
+        "spending_score",
+        "prediction",
+        "customer_segment"
+    )
+    .coalesce(1)
+    .write
+    .mode("overwrite")
+    .option("header", True)
+    .csv(predictions_output)
+)
+
+print("Predictions saved:", predictions_output)
+
+
+# ============================================================
+# 15. SAVE CLUSTER SUMMARY LOCALLY
+# ============================================================
+
+summary_output = os.path.join(
+    PREDICTIONS_DIR,
+    "cluster_summary.csv"
+)
+
+(
+    cluster_summary
+    .coalesce(1)
+    .write
+    .mode("overwrite")
+    .option("header", True)
+    .csv(summary_output)
+)
+
+print("Cluster summary saved:", summary_output)
+
+
+# ============================================================
+# 16. SAVE TRAINED MODELS LOCALLY
+# ============================================================
+
+print("\nSTEP 14: Saving trained models")
+
+kmeans_model.write().overwrite().save(
+    KMEANS_MODEL_PATH
+)
+
+scaler_model.write().overwrite().save(
+    SCALER_MODEL_PATH
+)
+
+print("K-Means model saved:", KMEANS_MODEL_PATH)
+print("Scaler model saved:", SCALER_MODEL_PATH)
+
+
+# ============================================================
+# 17. CREATE TRAINING SUMMARY JSON
+# ============================================================
+
+print("\nSTEP 15: Creating training metadata")
+
+training_summary = {
+    "project": "DAIRO PySpark K-Means Customer Segmentation",
+    "algorithm": "K-Means",
+    "k_value": K_VALUE,
+    "total_customers": customer_df.count(),
+    "features": feature_columns,
+    "silhouette_score": float(silhouette_score),
+    "spark_version": spark.version,
+    "pyspark_version": pyspark.__version__,
+    "python_version": platform.python_version(),
+    "training_timestamp": TIMESTAMP,
+    "s3_destination": S3_OUTPUT_PATH,
+    "cluster_labels": {
+        str(key): value
+        for key, value in segment_labels.items()
+    }
 }
 
-with open(RESULTS_PATH, "w") as f:
+metadata_file = os.path.join(
+    METADATA_DIR,
+    "training_summary.json"
+)
 
-    json.dump(execution_results, f, indent=4)
-
-print("Execution Results Saved:", RESULTS_PATH)
-
-
-# ------------------------------------------------------------
-# 20. LOCAL ARTIFACT VALIDATION
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("20. LOCAL ARTIFACT VALIDATION")
-print("=" * 70)
-
-expected_files = [
-    METADATA_PATH,
-    RESULTS_PATH,
-    CONFUSION_MATRIX_PATH,
-    PREDICTIONS_PATH
-]
-
-for file_path in expected_files:
-
-    if not os.path.isfile(file_path):
-
-        raise FileNotFoundError(
-            f"Missing artifact: {file_path}"
-        )
-
-    print(
-        "Verified:",
-        file_path,
-        "| Size:",
-        os.path.getsize(file_path),
-        "bytes"
+with open(metadata_file, "w") as file:
+    json.dump(
+        training_summary,
+        file,
+        indent=4
     )
 
-if not os.path.isdir(MODEL_PATH):
-
-    raise FileNotFoundError(
-        "Saved Spark model directory not found."
-    )
-
-model_files = []
-
-for root_dir, dirs, files in os.walk(MODEL_PATH):
-
-    for file_name in files:
-
-        model_files.append(
-            os.path.join(root_dir, file_name)
-        )
-
-if not model_files:
-
-    raise RuntimeError(
-        "Saved Spark model directory is empty."
-    )
-
-print("Spark Model Files:", len(model_files))
-print("Local Artifact Validation: SUCCESS")
+print(json.dumps(training_summary, indent=4))
 
 
-# ------------------------------------------------------------
-# 21. CHECK DAIRO STORAGE CONFIGURATION
-# ------------------------------------------------------------
+# ============================================================
+# 18. UPLOAD ALL FILES TO S3 USING BOTO3
+# ============================================================
 
-print("\n" + "=" * 70)
-print("21. DAIRO STORAGE CONFIGURATION")
-print("=" * 70)
-
-storage_uri = os.environ.get("DAIRO_STORAGE_URI")
-
-if not storage_uri:
-
-    raise RuntimeError(
-        "DAIRO_STORAGE_URI is not configured in the worker pod."
-    )
-
-if not storage_uri.startswith(
-    "s3://velero-backup-aws-dha/dairo-qa/"
-):
-
-    raise ValueError(
-        "Unexpected S3 location. Check DAIRO_STORAGE_URI."
-    )
-
-bucket, _, prefix = storage_uri.removeprefix(
-    "s3://"
-).partition("/")
-
-if prefix and not prefix.endswith("/"):
-    prefix += "/"
-
-S3_OUTPUT_PREFIX = prefix + "pyspark-random-forest/"
-
-print("S3 Bucket:", bucket)
-print("S3 Prefix:", S3_OUTPUT_PREFIX)
-
-
-# ------------------------------------------------------------
-# 22. INITIALIZE S3 CLIENT
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("22. INITIALIZE S3 CLIENT")
-print("=" * 70)
-
-s3 = boto3.client("s3")
-
-print("S3 Client Initialized Successfully")
-
-
-# ------------------------------------------------------------
-# 23. UPLOAD MODEL AND ARTIFACTS TO S3
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("23. UPLOADING ARTIFACTS TO S3")
-print("=" * 70)
+print("\nSTEP 16: Uploading artifacts to S3")
 
 uploaded_files = []
 
-for root_dir, dirs, files in os.walk(OUTPUT_DIR):
+for root, directories, files in os.walk(LOCAL_BASE):
 
-    for file_name in files:
+    for filename in files:
 
-        local_path = os.path.join(
-            root_dir,
-            file_name
-        )
+        local_file_path = os.path.join(root, filename)
 
         relative_path = os.path.relpath(
-            local_path,
-            OUTPUT_DIR
+            local_file_path,
+            LOCAL_BASE
         )
 
         s3_key = (
-            S3_OUTPUT_PREFIX +
-            relative_path.replace(os.sep, "/")
+            S3_PREFIX
+            + relative_path.replace(os.sep, "/")
         )
 
-        print("\nUploading:", relative_path)
+        print("Uploading:", relative_path)
 
-        s3.upload_file(
-            local_path,
-            bucket,
+        s3_client.upload_file(
+            local_file_path,
+            S3_BUCKET,
             s3_key
         )
 
-        print("Upload Completed:", relative_path)
+        uploaded_files.append(s3_key)
 
-        uploaded_files.append({
-            "file": relative_path,
-            "s3_key": s3_key,
-            "s3_uri": f"s3://{bucket}/{s3_key}",
-            "status": "UPLOADED"
-        })
+print("\nAll files uploaded successfully.")
+
+print("Number of uploaded files:", len(uploaded_files))
 
 
-# ------------------------------------------------------------
-# 24. VERIFY S3 UPLOAD
-# ------------------------------------------------------------
+# ============================================================
+# 19. VERIFY S3 UPLOAD
+# ============================================================
 
-print("\n" + "=" * 70)
-print("24. VERIFY S3 UPLOAD")
-print("=" * 70)
+print("\nSTEP 17: Verifying S3 files")
 
-for item in uploaded_files:
+paginator = s3_client.get_paginator("list_objects_v2")
 
-    response = s3.head_object(
-        Bucket=bucket,
-        Key=item["s3_key"]
+s3_objects = []
+
+for page in paginator.paginate(
+    Bucket=S3_BUCKET,
+    Prefix=S3_PREFIX
+):
+    s3_objects.extend(page.get("Contents", []))
+
+if not s3_objects:
+    raise RuntimeError(
+        "No objects found in S3 after upload."
     )
 
-    item["size_bytes"] = response["ContentLength"]
-    item["verification"] = "SUCCESS"
+print("\nFiles available in S3:")
 
-    print("Verified:", item["s3_uri"])
-    print("Size:", response["ContentLength"], "bytes")
-
-print("\nTotal Uploaded Files:", len(uploaded_files))
-
-
-# ------------------------------------------------------------
-# 25. UPDATE EXECUTION RESULTS
-# ------------------------------------------------------------
-
-execution_results["s3_upload"] = "SUCCESS"
-
-execution_results["uploaded_files"] = uploaded_files
-
-execution_results["s3_output_location"] = (
-    f"s3://{bucket}/{S3_OUTPUT_PREFIX}"
-)
-
-with open(RESULTS_PATH, "w") as f:
-
-    json.dump(execution_results, f, indent=4)
-
-# Upload the updated execution results.
-
-results_s3_key = (
-    S3_OUTPUT_PREFIX + "execution_results.json"
-)
-
-s3.upload_file(
-    RESULTS_PATH,
-    bucket,
-    results_s3_key
-)
-
-print("Updated Execution Results Uploaded Successfully")
-
-
-# ------------------------------------------------------------
-# 26. FINAL EXECUTION SUMMARY
-# ------------------------------------------------------------
-
-print("\n" + "=" * 70)
-print("DAIRO MLOPS PYSPARK EXECUTION SUMMARY")
-print("=" * 70)
-
-print("Package Validation: SUCCESS")
-print("Spark Initialization: SUCCESS")
-print("Dataset Creation: SUCCESS")
-print("Dataset Validation: SUCCESS")
-print("Feature Engineering: SUCCESS")
-print("Train/Test Split: SUCCESS")
-print("Model Training: SUCCESS")
-print("Model Prediction: SUCCESS")
-print("Model Evaluation: SUCCESS")
-print("Confusion Matrix: SUCCESS")
-print("Model Saving: SUCCESS")
-print("Model Loading: SUCCESS")
-print("Saved Model Prediction: SUCCESS")
-print("Metadata Generation: SUCCESS")
-print("Local Artifact Validation: SUCCESS")
-print("S3 Upload: SUCCESS")
-print("S3 Artifact Verification: SUCCESS")
-
-print("\nAccuracy:", round(accuracy * 100, 2), "%")
-print("Precision:", round(precision, 4))
-print("Recall:", round(recall, 4))
-print("F1 Score:", round(f1_score, 4))
-
-print("\nS3 Output Location:")
-print(f"s3://{bucket}/{S3_OUTPUT_PREFIX}")
-
-print("\nUploaded Files:")
-
-for item in uploaded_files:
-
+for item in s3_objects:
     print(
-        item["file"],
-        "->",
-        item["s3_uri"]
+        item["Key"],
+        "| Size:",
+        item["Size"],
+        "bytes"
     )
 
-print("\nTotal Uploaded Files:", len(uploaded_files))
+print("\nVerified S3 object count:", len(s3_objects))
 
-print("\n" + "=" * 70)
-print("DAIRO PYSPARK END-TO-END EXECUTION COMPLETED")
-print("=" * 70)
 
-print(
-    "\nModel training, evaluation, saving, loading, "
-    "S3 upload and artifact verification completed."
+# ============================================================
+# 20. RELOAD MODEL AND TEST PREDICTION LOCALLY
+# ============================================================
+
+print("\nSTEP 18: Reloading saved models locally")
+
+from pyspark.ml.clustering import KMeansModel
+from pyspark.ml.feature import StandardScalerModel
+
+loaded_scaler = StandardScalerModel.load(
+    SCALER_MODEL_PATH
 )
 
-print(
-    "\nNote: DAIRO model registration and endpoint deployment "
-    "are separate platform operations."
+loaded_kmeans = KMeansModel.load(
+    KMEANS_MODEL_PATH
 )
 
+print("Saved models loaded successfully.")
 
-# ------------------------------------------------------------
-# 27. STOP SPARK SESSION
-# ------------------------------------------------------------
 
-spark.stop()
+# ============================================================
+# 21. TEST WITH NEW CUSTOMER RECORDS
+# ============================================================
 
-print("\nSpark Session Stopped Successfully.")
-print("NOTEBOOK EXECUTION FINISHED.")
+print("\nSTEP 19: Testing new customer predictions")
+
+new_customers = [
+    (901, 25, 25000, 20),
+    (902, 35, 85000, 90),
+    (903, 45, 50000, 50)
+]
+
+new_customer_df = spark.createDataFrame(
+    new_customers,
+    customer_columns
+)
+
+new_assembled_df = assembler.transform(
+    new_customer_df
+)
+
+new_scaled_df = loaded_scaler.transform(
+    new_assembled_df
+)
+
+new_predictions_df = loaded_kmeans.transform(
+    new_scaled_df
+)
+
+new_final_df = new_predictions_df.withColumn(
+    "customer_segment",
+    label_udf(col("prediction"))
+)
+
+new_final_df.select(
+    "customer_id",
+    "age",
+    "annual_income",
+    "spending_score",
+    "prediction",
+    "customer_segment"
+).show(truncate=False)
+
+
+# ============================================================
+# 22. FINAL STATUS
+# ============================================================
+
+print("\n" + "=" * 65)
+print("DAIRO PYSPARK K-MEANS PROJECT COMPLETED")
+print("=" * 65)
+
+print("Dataset generation       : SUCCESS")
+print("Feature engineering      : SUCCESS")
+print("Feature scaling          : SUCCESS")
+print("K-Means training         : SUCCESS")
+print("Customer predictions     : SUCCESS")
+print("Model evaluation         : SUCCESS")
+print("Local model saving       : SUCCESS")
+print("S3 artifact upload       : SUCCESS")
+print("S3 upload verification   : SUCCESS")
+print("Model reload test        : SUCCESS")
+
+print("\nS3 OUTPUT LOCATION:")
+print(S3_OUTPUT_PATH)
+
+print("\nLOCAL OUTPUT LOCATION:")
+print(LOCAL_BASE)
+
+print("\nTotal uploaded files:", len(uploaded_files))
+
+print("=" * 65)
