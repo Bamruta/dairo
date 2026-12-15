@@ -3,14 +3,17 @@
 # DAIRO MLOPS - PYSPARK END-TO-END PROJECT
 # CUSTOMER SEGMENTATION USING K-MEANS
 #
-# Python       : 3.13 compatible
+# Python       : Compatible runtime (3.12/3.13 subject to support)
 # PySpark      : 4.2.0
 # Algorithm    : K-Means (K=3)
 # S3 Upload    : boto3
+# Java         : Validate and configure JAVA_HOME automatically
 #
 # NOTE:
-# This code does NOT use Spark S3A.
-# It saves artifacts locally and uploads them using boto3.
+# - Does not use Spark S3A.
+# - Saves artifacts locally.
+# - Uploads artifacts using boto3.
+# - Java must already be installed in the worker container.
 # ============================================================
 
 import os
@@ -19,15 +22,32 @@ import json
 import random
 import platform
 import shutil
+import re
+import subprocess
+
+from pathlib import Path
 from datetime import datetime
 
 import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
 
+import pyspark
+
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, count, avg
-from pyspark.ml.feature import VectorAssembler, StandardScaler
-from pyspark.ml.clustering import KMeans
+from pyspark.sql.functions import col, count, avg, udf
+from pyspark.sql.types import StringType
+
+from pyspark.ml.feature import (
+    VectorAssembler,
+    StandardScaler,
+    StandardScalerModel
+)
+
+from pyspark.ml.clustering import (
+    KMeans,
+    KMeansModel
+)
+
 from pyspark.ml.evaluation import ClusteringEvaluator
 
 
@@ -67,12 +87,13 @@ for directory in [
 ]:
     os.makedirs(directory, exist_ok=True)
 
-print("=" * 65)
+print("=" * 70)
 print("DAIRO MLOPS - PYSPARK K-MEANS CUSTOMER SEGMENTATION")
-print("=" * 65)
+print("=" * 70)
 
 print("Python version:", sys.version)
 print("Platform:", platform.platform())
+print("PySpark version:", pyspark.__version__)
 print("S3 destination:", S3_OUTPUT_PATH)
 
 
@@ -82,36 +103,152 @@ print("S3 destination:", S3_OUTPUT_PATH)
 
 print("\nSTEP 1: Checking PySpark")
 
-try:
-    import pyspark
-
-    print("PySpark version:", pyspark.__version__)
-
-except Exception as error:
+if pyspark.__version__ != "4.2.0":
     raise RuntimeError(
-        f"PySpark is not available: {error}"
+        f"Expected PySpark 4.2.0, found {pyspark.__version__}"
     )
 
+print("PySpark installation: SUCCESS")
+
 
 # ============================================================
-# 3. CHECK BOTO3 AND AWS CREDENTIALS
+# 3. JAVA VALIDATION AND JAVA_HOME CONFIGURATION
 # ============================================================
 
-print("\nSTEP 2: Checking AWS S3 connectivity")
+print("\nSTEP 2: Checking Java runtime")
+
+java_home = os.environ.get("JAVA_HOME")
+java_executable = None
+
+# First check the configured JAVA_HOME
+if java_home:
+    candidate = os.path.join(java_home, "bin", "java")
+
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        java_executable = candidate
+        print("Existing JAVA_HOME is valid:", java_home)
+    else:
+        print("Existing JAVA_HOME is invalid:", java_home)
+
+# If JAVA_HOME is missing or invalid, locate Java using PATH
+if java_executable is None:
+
+    java_path = shutil.which("java")
+
+    if java_path:
+        java_executable = str(Path(java_path).resolve())
+
+        # Derive JAVA_HOME from the resolved Java executable
+        java_home = str(Path(java_executable).parent.parent)
+
+        if not os.path.isfile(
+            os.path.join(java_home, "bin", "java")
+        ):
+            raise RuntimeError(
+                "Java executable was found, but JAVA_HOME "
+                "could not be determined correctly."
+            )
+
+        os.environ["JAVA_HOME"] = java_home
+
+        # Add Java bin directory to PATH
+        os.environ["PATH"] = (
+            os.path.join(java_home, "bin")
+            + os.pathsep
+            + os.environ.get("PATH", "")
+        )
+
+        print("JAVA_HOME configured automatically:", java_home)
+
+    else:
+        raise RuntimeError(
+            "\nJAVA RUNTIME NOT FOUND.\n"
+            "Java is not available in the worker container.\n"
+            "Please ask the DAIRO development team to install "
+            "a Spark-compatible Java runtime and configure "
+            "JAVA_HOME in the worker container."
+        )
+
+# Validate Java executable
+print("Java executable:", java_executable)
+print("JAVA_HOME:", os.environ.get("JAVA_HOME"))
+
+java_result = subprocess.run(
+    [java_executable, "-version"],
+    capture_output=True,
+    text=True
+)
+
+java_version_output = (
+    java_result.stderr + "\n" + java_result.stdout
+).strip()
+
+print("Java version information:")
+print(java_version_output)
+
+if java_result.returncode != 0:
+    raise RuntimeError("Java version validation failed.")
+
+version_match = re.search(
+    r'version\s+"(\d+)|openjdk\s+(\d+)|java\s+(\d+)',
+    java_version_output,
+    re.IGNORECASE
+)
+
+if version_match:
+    java_major = int(
+        next(group for group in version_match.groups() if group)
+    )
+
+    print("Java major version:", java_major)
+
+    if java_major < 17:
+        raise RuntimeError(
+            "Java 17 or newer is required for Spark 4.x. "
+            f"Detected Java version: {java_major}"
+        )
+else:
+    raise RuntimeError(
+        "Unable to determine Java major version."
+    )
+
+print("Java runtime validation: SUCCESS")
+
+
+# ============================================================
+# 4. CHECK NUMPY AND REQUIRED PACKAGES
+# ============================================================
+
+print("\nSTEP 3: Checking required packages")
+
+import numpy
+import boto3
+
+print("NumPy version:", numpy.__version__)
+print("Boto3 version:", boto3.__version__)
+print("PySpark version:", pyspark.__version__)
+
+print("Required package validation: SUCCESS")
+
+
+# ============================================================
+# 5. CHECK AWS S3 CONNECTIVITY
+# ============================================================
+
+print("\nSTEP 4: Checking AWS S3 connectivity")
 
 try:
     aws_session = boto3.Session()
+
     aws_credentials = aws_session.get_credentials()
 
     if aws_credentials is None:
         raise RuntimeError(
-            "AWS credentials not found. Configure an IAM role "
-            "or AWS credentials for this notebook."
+            "AWS credentials not found."
         )
 
     s3_client = aws_session.client("s3")
 
-    # Check bucket access
     s3_client.head_bucket(Bucket=S3_BUCKET)
 
     print("AWS credentials: Available")
@@ -120,16 +257,16 @@ try:
 
 except Exception as error:
     raise RuntimeError(
-        "S3 pre-check failed. Check the notebook's AWS IAM role "
-        "and S3 permissions. Details: " + str(error)
+        "S3 pre-check failed. Check IAM permissions. "
+        + str(error)
     )
 
 
 # ============================================================
-# 4. CREATE SPARK SESSION
+# 6. CREATE SPARK SESSION
 # ============================================================
 
-print("\nSTEP 3: Starting Spark session")
+print("\nSTEP 5: Starting Spark session")
 
 spark = (
     SparkSession.builder
@@ -142,36 +279,34 @@ spark.sparkContext.setLogLevel("WARN")
 print("Spark version:", spark.version)
 print("Spark application:", spark.sparkContext.appName)
 
+print("Spark session initialized successfully.")
+
 
 # ============================================================
-# 5. GENERATE SAMPLE CUSTOMER DATASET
+# 7. GENERATE SAMPLE CUSTOMER DATASET
 # ============================================================
 
-print("\nSTEP 4: Generating customer dataset")
+print("\nSTEP 6: Generating customer dataset")
 
 random.seed(RANDOM_SEED)
 
 customers = []
 
-# Three sample customer profiles.
-# These are illustrative synthetic data, not real customers.
+# Three illustrative synthetic customer profiles
 
 for i in range(1, 301):
 
     if i <= 100:
-        # Group A: Lower income, lower spending
         age = random.randint(20, 40)
         annual_income = random.randint(15000, 35000)
         spending_score = random.randint(10, 35)
 
     elif i <= 200:
-        # Group B: Higher income, higher spending
         age = random.randint(25, 50)
         annual_income = random.randint(65000, 100000)
         spending_score = random.randint(65, 100)
 
     else:
-        # Group C: Moderate income and spending
         age = random.randint(30, 60)
         annual_income = random.randint(35000, 65000)
         spending_score = random.randint(35, 65)
@@ -195,20 +330,20 @@ customer_df = spark.createDataFrame(
     customer_columns
 )
 
-print("Total customers:", customer_df.count())
+total_customers = customer_df.count()
+
+print("Total customers:", total_customers)
 
 customer_df.show(10, truncate=False)
 
 
 # ============================================================
-# 6. DATASET VALIDATION
+# 8. DATASET VALIDATION
 # ============================================================
 
-print("\nSTEP 5: Validating dataset")
+print("\nSTEP 7: Validating dataset")
 
 customer_df.printSchema()
-
-print("Dataset statistics:")
 
 customer_df.describe(
     "age",
@@ -226,12 +361,14 @@ print("Null values:", null_counts)
 if any(value > 0 for value in null_counts.values()):
     raise ValueError("Dataset contains null values.")
 
+print("Dataset validation: SUCCESS")
+
 
 # ============================================================
-# 7. FEATURE ENGINEERING
+# 9. FEATURE ENGINEERING
 # ============================================================
 
-print("\nSTEP 6: Preparing customer features")
+print("\nSTEP 8: Preparing customer features")
 
 feature_columns = [
     "age",
@@ -246,19 +383,19 @@ assembler = VectorAssembler(
 
 assembled_df = assembler.transform(customer_df)
 
-print("Feature vector created successfully")
-
 assembled_df.select(
     "customer_id",
     "raw_features"
 ).show(5, truncate=False)
 
+print("Feature engineering: SUCCESS")
+
 
 # ============================================================
-# 8. FEATURE SCALING
+# 10. FEATURE SCALING
 # ============================================================
 
-print("\nSTEP 7: Scaling features")
+print("\nSTEP 9: Scaling features")
 
 scaler = StandardScaler(
     inputCol="raw_features",
@@ -271,19 +408,19 @@ scaler_model = scaler.fit(assembled_df)
 
 scaled_df = scaler_model.transform(assembled_df)
 
-print("Feature scaling completed")
-
 scaled_df.select(
     "customer_id",
     "features"
 ).show(5, truncate=False)
 
+print("Feature scaling: SUCCESS")
+
 
 # ============================================================
-# 9. TRAIN K-MEANS MODEL
+# 11. TRAIN K-MEANS MODEL
 # ============================================================
 
-print("\nSTEP 8: Training K-Means model")
+print("\nSTEP 10: Training K-Means model")
 
 kmeans = KMeans(
     featuresCol="features",
@@ -308,14 +445,12 @@ for index, center in enumerate(kmeans_model.clusterCenters()):
 
 
 # ============================================================
-# 10. GENERATE PREDICTIONS
+# 12. GENERATE PREDICTIONS
 # ============================================================
 
-print("\nSTEP 9: Generating customer segments")
+print("\nSTEP 11: Generating customer segments")
 
 predictions_df = kmeans_model.transform(scaled_df)
-
-print("Predictions generated successfully")
 
 predictions_df.select(
     "customer_id",
@@ -325,12 +460,14 @@ predictions_df.select(
     "prediction"
 ).show(20, truncate=False)
 
+print("Predictions generated successfully.")
+
 
 # ============================================================
-# 11. CLUSTER ANALYSIS
+# 13. CLUSTER ANALYSIS
 # ============================================================
 
-print("\nSTEP 10: Analyzing customer clusters")
+print("\nSTEP 12: Analyzing customer clusters")
 
 cluster_summary = (
     predictions_df
@@ -346,9 +483,6 @@ cluster_summary = (
 
 cluster_summary.show(truncate=False)
 
-# Create descriptive labels based on average spending.
-# K-Means cluster IDs themselves have no fixed business meaning.
-
 cluster_rows = cluster_summary.collect()
 
 spending_order = sorted(
@@ -359,17 +493,17 @@ spending_order = sorted(
 segment_labels = {}
 
 if len(spending_order) == 3:
+
     segment_labels[spending_order[0]["prediction"]] = "Low Spending"
     segment_labels[spending_order[1]["prediction"]] = "Medium Spending"
     segment_labels[spending_order[2]["prediction"]] = "High Spending"
+
 else:
+
     for row in spending_order:
         segment_labels[row["prediction"]] = (
             f"Segment {row['prediction']}"
         )
-
-from pyspark.sql.functions import udf
-from pyspark.sql.types import StringType
 
 label_udf = udf(
     lambda cluster_id: segment_labels.get(
@@ -397,10 +531,10 @@ final_predictions_df.select(
 
 
 # ============================================================
-# 12. MODEL EVALUATION
+# 14. MODEL EVALUATION
 # ============================================================
 
-print("\nSTEP 11: Evaluating K-Means model")
+print("\nSTEP 13: Evaluating K-Means model")
 
 evaluator = ClusteringEvaluator(
     featuresCol="features",
@@ -414,16 +548,16 @@ silhouette_score = evaluator.evaluate(predictions_df)
 print("Silhouette score:", silhouette_score)
 
 print(
-    "Interpretation: A higher silhouette score generally "
-    "indicates better-separated clusters."
+    "A higher silhouette score generally indicates "
+    "better-separated clusters."
 )
 
 
 # ============================================================
-# 13. SAVE DATASET LOCALLY
+# 15. SAVE ORIGINAL DATASET LOCALLY
 # ============================================================
 
-print("\nSTEP 12: Saving original dataset")
+print("\nSTEP 14: Saving original dataset")
 
 dataset_output = os.path.join(
     DATASET_DIR,
@@ -443,10 +577,10 @@ print("Dataset saved:", dataset_output)
 
 
 # ============================================================
-# 14. SAVE PREDICTIONS LOCALLY
+# 16. SAVE CUSTOMER PREDICTIONS LOCALLY
 # ============================================================
 
-print("\nSTEP 13: Saving customer predictions")
+print("\nSTEP 15: Saving customer predictions")
 
 predictions_output = os.path.join(
     PREDICTIONS_DIR,
@@ -473,7 +607,7 @@ print("Predictions saved:", predictions_output)
 
 
 # ============================================================
-# 15. SAVE CLUSTER SUMMARY LOCALLY
+# 17. SAVE CLUSTER SUMMARY
 # ============================================================
 
 summary_output = os.path.join(
@@ -494,10 +628,10 @@ print("Cluster summary saved:", summary_output)
 
 
 # ============================================================
-# 16. SAVE TRAINED MODELS LOCALLY
+# 18. SAVE TRAINED MODELS LOCALLY
 # ============================================================
 
-print("\nSTEP 14: Saving trained models")
+print("\nSTEP 16: Saving trained models")
 
 kmeans_model.write().overwrite().save(
     KMEANS_MODEL_PATH
@@ -512,21 +646,23 @@ print("Scaler model saved:", SCALER_MODEL_PATH)
 
 
 # ============================================================
-# 17. CREATE TRAINING SUMMARY JSON
+# 19. CREATE TRAINING SUMMARY JSON
 # ============================================================
 
-print("\nSTEP 15: Creating training metadata")
+print("\nSTEP 17: Creating training metadata")
 
 training_summary = {
     "project": "DAIRO PySpark K-Means Customer Segmentation",
     "algorithm": "K-Means",
     "k_value": K_VALUE,
-    "total_customers": customer_df.count(),
+    "total_customers": total_customers,
     "features": feature_columns,
     "silhouette_score": float(silhouette_score),
     "spark_version": spark.version,
     "pyspark_version": pyspark.__version__,
+    "numpy_version": numpy.__version__,
     "python_version": platform.python_version(),
+    "java_home": os.environ.get("JAVA_HOME"),
     "training_timestamp": TIMESTAMP,
     "s3_destination": S3_OUTPUT_PATH,
     "cluster_labels": {
@@ -551,10 +687,10 @@ print(json.dumps(training_summary, indent=4))
 
 
 # ============================================================
-# 18. UPLOAD ALL FILES TO S3 USING BOTO3
+# 20. UPLOAD ALL ARTIFACTS TO S3 USING BOTO3
 # ============================================================
 
-print("\nSTEP 16: Uploading artifacts to S3")
+print("\nSTEP 18: Uploading artifacts to S3")
 
 uploaded_files = []
 
@@ -584,16 +720,15 @@ for root, directories, files in os.walk(LOCAL_BASE):
 
         uploaded_files.append(s3_key)
 
-print("\nAll files uploaded successfully.")
-
+print("All files uploaded successfully.")
 print("Number of uploaded files:", len(uploaded_files))
 
 
 # ============================================================
-# 19. VERIFY S3 UPLOAD
+# 21. VERIFY S3 UPLOAD
 # ============================================================
 
-print("\nSTEP 17: Verifying S3 files")
+print("\nSTEP 19: Verifying S3 files")
 
 paginator = s3_client.get_paginator("list_objects_v2")
 
@@ -613,6 +748,7 @@ if not s3_objects:
 print("\nFiles available in S3:")
 
 for item in s3_objects:
+
     print(
         item["Key"],
         "| Size:",
@@ -620,17 +756,14 @@ for item in s3_objects:
         "bytes"
     )
 
-print("\nVerified S3 object count:", len(s3_objects))
+print("Verified S3 object count:", len(s3_objects))
 
 
 # ============================================================
-# 20. RELOAD MODEL AND TEST PREDICTION LOCALLY
+# 22. RELOAD SAVED MODELS LOCALLY
 # ============================================================
 
-print("\nSTEP 18: Reloading saved models locally")
-
-from pyspark.ml.clustering import KMeansModel
-from pyspark.ml.feature import StandardScalerModel
+print("\nSTEP 20: Reloading saved models")
 
 loaded_scaler = StandardScalerModel.load(
     SCALER_MODEL_PATH
@@ -644,10 +777,10 @@ print("Saved models loaded successfully.")
 
 
 # ============================================================
-# 21. TEST WITH NEW CUSTOMER RECORDS
+# 23. TEST WITH NEW CUSTOMER RECORDS
 # ============================================================
 
-print("\nSTEP 19: Testing new customer predictions")
+print("\nSTEP 21: Testing new customer predictions")
 
 new_customers = [
     (901, 25, 25000, 20),
@@ -688,14 +821,20 @@ new_final_df.select(
 
 
 # ============================================================
-# 22. FINAL STATUS
+# 24. FINAL STATUS
 # ============================================================
 
-print("\n" + "=" * 65)
+print("\n" + "=" * 70)
 print("DAIRO PYSPARK K-MEANS PROJECT COMPLETED")
-print("=" * 65)
+print("=" * 70)
 
+print("Package validation       : SUCCESS")
+print("Java validation          : SUCCESS")
+print("AWS credentials          : SUCCESS")
+print("S3 connectivity          : SUCCESS")
+print("Spark session            : SUCCESS")
 print("Dataset generation       : SUCCESS")
+print("Dataset validation       : SUCCESS")
 print("Feature engineering      : SUCCESS")
 print("Feature scaling          : SUCCESS")
 print("K-Means training         : SUCCESS")
@@ -705,6 +844,7 @@ print("Local model saving       : SUCCESS")
 print("S3 artifact upload       : SUCCESS")
 print("S3 upload verification   : SUCCESS")
 print("Model reload test        : SUCCESS")
+print("New customer prediction  : SUCCESS")
 
 print("\nS3 OUTPUT LOCATION:")
 print(S3_OUTPUT_PATH)
@@ -712,6 +852,15 @@ print(S3_OUTPUT_PATH)
 print("\nLOCAL OUTPUT LOCATION:")
 print(LOCAL_BASE)
 
-print("\nTotal uploaded files:", len(uploaded_files))
+print("\nTOTAL UPLOADED FILES:", len(uploaded_files))
 
-print("=" * 65)
+print("=" * 70)
+
+
+# ============================================================
+# 25. STOP SPARK SESSION
+# ============================================================
+
+spark.stop()
+
+print("Spark session stopped successfully.")
