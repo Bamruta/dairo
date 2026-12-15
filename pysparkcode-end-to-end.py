@@ -39,7 +39,7 @@ S3_BUCKET = "velero-backup-aws-dha"
 
 S3_PREFIX = (
     "dairo-qa/896273f9-6e5d-4d58-9258-1f9613d04c18/"
-    "pyspark-endtoend/"
+    "pyspark-endtoend-dairo-ui/"
 )
 
 S3_OUTPUT_PATH = f"s3://{S3_BUCKET}/{S3_PREFIX}"
