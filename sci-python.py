@@ -1,7 +1,9 @@
+
 # ============================================================
 # DAIRO SCIENTIFIC PYTHON
 # RANDOM FOREST - CUSTOMER CHURN PREDICTION
 # Training, Evaluation, Saving, Loading and S3 Upload
+# DAIRO MODEL FORMAT: SKLEARN / model.joblib
 # ============================================================
 
 import os
@@ -57,11 +59,13 @@ print("Boto3:", boto3.__version__)
 print("DAIRO SDK: Available")
 
 # ------------------------------------------------------------
-# 2. CONFIGURE S3 STORAGE
+# 2. CONFIGURE STORAGE
 # ------------------------------------------------------------
 
 DAIRO_STORAGE_URI = (
-    "s3://velero-backup-aws-dha/dairo-qa/896273f9-6e5d-4d58-9258-1f9613d04c18/runs/sci-py-test/model/"
+    "s3://velero-backup-aws-dha/"
+    "dairo-qa/896273f9-6e5d-4d58-9258-1f9613d04c18/"
+    "runs/sci-py-test/model/"
 )
 
 os.environ["DAIRO_STORAGE_URI"] = DAIRO_STORAGE_URI
@@ -97,7 +101,6 @@ usage_hours = np.random.randint(
     1, 200, number_of_customers
 )
 
-# Create churn labels based on customer behaviour
 churn_probability = (
     0.15
     + (support_calls * 0.055)
@@ -212,9 +215,12 @@ output_dir = "/tmp/dairo-random-forest-output"
 
 os.makedirs(output_dir, exist_ok=True)
 
+# IMPORTANT: DAIRO expects model.joblib at the
+# TOP LEVEL of the registered model source.
+
 model_path = os.path.join(
     output_dir,
-    "random_forest_churn_model.joblib"
+    "model.joblib"
 )
 
 dataset_path = os.path.join(
@@ -248,25 +254,44 @@ prediction_results.to_csv(
     index=False
 )
 
-importance.to_csv(importance_path, index=False)
+importance.to_csv(
+    importance_path,
+    index=False
+)
+
+# Save model using required filename
 
 joblib.dump(model, model_path)
+
+if not os.path.isfile(model_path):
+    raise FileNotFoundError("model.joblib was not created")
+
+if os.path.getsize(model_path) == 0:
+    raise RuntimeError("model.joblib is empty")
+
+print("\nModel saved successfully:", model_path)
+print("Model size:", os.path.getsize(model_path), "bytes")
+
+# Save metadata
 
 metadata = {
     "model_name": "Random Forest Customer Churn",
     "algorithm": "RandomForestClassifier",
+    "framework": "scikit-learn",
+    "format": "sklearn",
+    "model_format": "joblib",
+    "model_file": "model.joblib",
     "scikit_learn_version": sklearn.__version__,
     "accuracy": float(accuracy),
     "training_records": int(len(X_train)),
     "testing_records": int(len(X_test)),
-    "created_at": datetime.now().isoformat(),
-    "model_file": "random_forest_churn_model.joblib"
+    "created_at": datetime.now().isoformat()
 }
 
 with open(metadata_path, "w") as f:
     json.dump(metadata, f, indent=4)
 
-print("\nModel and output files saved locally")
+print("\nAll output files saved locally")
 
 # ------------------------------------------------------------
 # 9. RELOAD AND VALIDATE MODEL
@@ -298,7 +323,10 @@ new_customers["predicted_churn"] = new_predictions
 
 new_customers["prediction_label"] = (
     new_customers["predicted_churn"]
-    .map({0: "Not Likely to Churn", 1: "Likely to Churn"})
+    .map({
+        0: "Not Likely to Churn",
+        1: "Likely to Churn"
+    })
 )
 
 new_predictions_path = os.path.join(
@@ -315,10 +343,10 @@ print("\nNew Customer Predictions:")
 print(new_customers)
 
 # ------------------------------------------------------------
-# 11. UPLOAD FILES TO S3 USING BOTO3
+# 11. UPLOAD OUTPUT FILES TO S3
 # ------------------------------------------------------------
 
-print("\nUploading files to S3...")
+print("\nUploading output files to S3...")
 
 for filename in os.listdir(output_dir):
 
@@ -347,20 +375,33 @@ print("\nS3 upload completed")
 # 12. SAVE MODEL USING DAIRO SDK
 # ------------------------------------------------------------
 
+# Write model at the TOP LEVEL of DAIRO model storage.
+# Do not use models/ subdirectory.
+
 with open(model_path, "rb") as f:
-    dairo.write(
-        "models/random_forest_churn_model.joblib",
-        f.read()
-    )
+    model_bytes = f.read()
+
+dairo.write(
+    "model.joblib",
+    model_bytes
+)
 
 print("\nDAIRO SDK model write completed")
 
+# ------------------------------------------------------------
+# 13. VERIFY DAIRO MODEL OUTPUT
+# ------------------------------------------------------------
+
 print("\nDAIRO model listing:")
 
-print(dairo.ls("models/"))
+dairo_files = dairo.ls("")
+
+print(dairo_files)
+
+print("\nVerify that model.joblib appears at the top level.")
 
 # ------------------------------------------------------------
-# 13. FINAL SUMMARY
+# 14. FINAL SUMMARY
 # ------------------------------------------------------------
 
 print("\n" + "=" * 65)
@@ -368,9 +409,17 @@ print("RANDOM FOREST TRAINING COMPLETED")
 print("=" * 65)
 
 print("Algorithm: Random Forest Classifier")
+print("Framework: Scikit-learn")
+print("Model Format: Joblib")
+print("Model Filename: model.joblib")
 print("Accuracy:", round(accuracy * 100, 2), "%")
-print("Model file:", model_path)
-print("S3 location:", "s3://" + bucket + "/" + s3_prefix)
+print("Local Model:", model_path)
+
+print(
+    "S3 Location:",
+    "s3://" + bucket + "/" + s3_prefix
+)
+
 print("DAIRO SDK write: Completed")
 
-print("\nPlease validate model registration and packaging separately.")
+print("\nValidate model registration and packaging separately.")
