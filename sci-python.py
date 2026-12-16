@@ -62,7 +62,7 @@ print("DAIRO SDK: Available")
 
 DAIRO_STORAGE_URI = (
     "s3://velero-backup-aws-dha/"
-    "dairo-qa/896273f9-6e5d-4d58-9258-1f9613d04c18/"
+    "dairo-qa/896273f9-6e5d-4d58-9258-1f9613d04c18/sci-py-code"
 )
 
 os.environ["DAIRO_STORAGE_URI"] = DAIRO_STORAGE_URI
