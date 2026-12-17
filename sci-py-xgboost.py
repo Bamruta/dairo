@@ -1,605 +1,260 @@
 
-# ============================================================
-# DAIRO SCIENTIFIC PYTHON
-# XGBOOST - CUSTOMER CHURN PREDICTION
-#
-# Job Name       : sci-py-xgboost-v2
-# Algorithm      : XGBoost Classifier
-# Framework      : XGBoost
-# Model Format   : Native XGBoost JSON
-# Model Filename : model.json
-# Artifact Path  : model/model.json
-# Storage        : DAIRO SDK + S3
-# GPU            : Not Required
-# ============================================================
-
 import os
 import sys
 import json
-import importlib.util
+import traceback
 from datetime import datetime
-from urllib.parse import urlparse
-
-# ============================================================
-# 1. CHECK REQUIRED PACKAGES
-# ============================================================
-
-required_packages = [
-    "numpy",
-    "pandas",
-    "sklearn",
-    "xgboost",
-    "dairo",
-    "boto3"
-]
-
-missing_packages = []
-
-for package in required_packages:
-    if importlib.util.find_spec(package) is None:
-        missing_packages.append(package)
-
-if missing_packages:
-    raise ImportError(
-        "Missing required packages: "
-        + ", ".join(missing_packages)
-        + ". Install them through the DAIRO runtime configuration."
-    )
 
 import numpy as np
 import pandas as pd
 import sklearn
 import xgboost as xgb
 import dairo
-import boto3
 
 from xgboost import XGBClassifier
-
 from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 
-from sklearn.metrics import (
-    accuracy_score,
-    classification_report,
-    confusion_matrix
-)
 
-print("=" * 70)
-print("DAIRO SCIENTIFIC PYTHON - XGBOOST CUSTOMER CHURN")
-print("=" * 70)
+def log(message):
+    print(message, flush=True)
 
-# ============================================================
-# 2. ENVIRONMENT INFORMATION
-# ============================================================
 
-print("\nPython:", sys.version)
-print("XGBoost:", xgb.__version__)
-print("Scikit-learn:", sklearn.__version__)
-print("NumPy:", np.__version__)
-print("Pandas:", pd.__version__)
-print("Boto3:", boto3.__version__)
-print("DAIRO SDK: Available")
+try:
+    # --------------------------------------------------
+    # 1. ENVIRONMENT INFORMATION
+    # --------------------------------------------------
 
-# ============================================================
-# 3. DAIRO STORAGE CONFIGURATION
-# ============================================================
+    log("=" * 65)
+    log("DAIRO SCIENTIFIC PYTHON - XGBOOST CUSTOMER CHURN")
+    log("=" * 65)
 
-STORAGE_URI = os.environ.get("DAIRO_STORAGE_URI")
+    log("Python: " + sys.version)
+    log("NumPy: " + np.__version__)
+    log("Pandas: " + pd.__version__)
+    log("Scikit-learn: " + sklearn.__version__)
+    log("XGBoost: " + xgb.__version__)
 
-if not STORAGE_URI:
-    raise EnvironmentError(
-        "DAIRO_STORAGE_URI is not configured"
+    # --------------------------------------------------
+    # 2. GENERATE CUSTOMER DATASET
+    # --------------------------------------------------
+
+    log("\nSTEP 1: Generating customer dataset")
+
+    np.random.seed(42)
+
+    n = 1000
+
+    df = pd.DataFrame({
+        "tenure": np.random.randint(1, 72, n),
+        "monthly_charges": np.random.randint(20, 150, n),
+        "support_calls": np.random.randint(0, 10, n),
+        "usage_hours": np.random.randint(1, 200, n)
+    })
+
+    probability = (
+        0.15
+        + df["support_calls"] * 0.055
+        - df["tenure"] * 0.004
+        + df["monthly_charges"] * 0.001
     )
 
-parsed_uri = urlparse(STORAGE_URI)
+    probability = np.clip(probability, 0.05, 0.90)
 
-if parsed_uri.scheme != "s3" or not parsed_uri.netloc:
-    raise ValueError(
-        "Invalid DAIRO_STORAGE_URI: " + STORAGE_URI
-    )
+    df["churn"] = (
+        np.random.random(n) < probability
+    ).astype(int)
 
-S3_BUCKET = parsed_uri.netloc
+    log("Dataset shape: " + str(df.shape))
+    log("Dataset generated successfully")
 
-BASE_PREFIX = parsed_uri.path.strip("/")
+    # --------------------------------------------------
+    # 3. PREPARE TRAINING DATA
+    # --------------------------------------------------
 
-# Separate backup folder for this new job
-S3_PREFIX = (
-    BASE_PREFIX + "/" if BASE_PREFIX else ""
-) + "sci-py-xgboost-v2/"
+    log("\nSTEP 2: Preparing training data")
 
-S3_DESTINATION = (
-    "s3://" + S3_BUCKET + "/" + S3_PREFIX
-)
-
-print("\nDAIRO base storage:", STORAGE_URI)
-print("Custom S3 backup:", S3_DESTINATION)
-
-# Use credentials configured in the DAIRO pod
-session = boto3.Session()
-s3_client = session.client("s3")
-
-print("AWS Region:", session.region_name)
-
-# ============================================================
-# 4. GENERATE CUSTOMER CHURN DATASET
-# ============================================================
-
-np.random.seed(42)
-
-number_of_customers = 1000
-
-tenure = np.random.randint(
-    1, 72, number_of_customers
-)
-
-monthly_charges = np.random.randint(
-    20, 150, number_of_customers
-)
-
-support_calls = np.random.randint(
-    0, 10, number_of_customers
-)
-
-usage_hours = np.random.randint(
-    1, 200, number_of_customers
-)
-
-churn_probability = (
-    0.15
-    + (support_calls * 0.055)
-    - (tenure * 0.004)
-    + (monthly_charges * 0.001)
-)
-
-churn_probability = np.clip(
-    churn_probability,
-    0.05,
-    0.90
-)
-
-churn = (
-    np.random.random(number_of_customers)
-    < churn_probability
-).astype(int)
-
-df = pd.DataFrame({
-    "tenure": tenure,
-    "monthly_charges": monthly_charges,
-    "support_calls": support_calls,
-    "usage_hours": usage_hours,
-    "churn": churn
-})
-
-print("\nDataset generated successfully")
-print(df.head())
-
-print("\nDataset shape:", df.shape)
-
-print("\nChurn distribution:")
-print(df["churn"].value_counts())
-
-# ============================================================
-# 5. PREPARE TRAINING DATA
-# ============================================================
-
-X = df[
-    [
+    features = [
         "tenure",
         "monthly_charges",
         "support_calls",
         "usage_hours"
     ]
-]
 
-y = df["churn"]
+    X = df[features]
+    y = df["churn"]
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.20,
-    random_state=42,
-    stratify=y
-)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.20,
+        random_state=42,
+        stratify=y
+    )
 
-print("\nTraining records:", len(X_train))
-print("Testing records:", len(X_test))
+    log("Training records: " + str(len(X_train)))
+    log("Testing records: " + str(len(X_test)))
 
-# ============================================================
-# 6. TRAIN XGBOOST MODEL
-# ============================================================
+    # --------------------------------------------------
+    # 4. TRAIN XGBOOST MODEL
+    # --------------------------------------------------
 
-model = XGBClassifier(
-    n_estimators=100,
-    max_depth=4,
-    learning_rate=0.1,
-    subsample=0.8,
-    colsample_bytree=0.8,
-    objective="binary:logistic",
-    eval_metric="logloss",
-    random_state=42,
-    n_jobs=2
-)
+    log("\nSTEP 3: Training XGBoost model")
 
-print("\nStarting XGBoost training...")
+    model = XGBClassifier(
+        n_estimators=100,
+        max_depth=4,
+        learning_rate=0.1,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        objective="binary:logistic",
+        eval_metric="logloss",
+        random_state=42,
+        n_jobs=2,
+        tree_method="hist"
+    )
 
-model.fit(
-    X_train,
-    y_train
-)
+    model.fit(X_train, y_train)
 
-print("\nXGBoost training completed successfully")
+    log("XGBoost training completed successfully")
 
-# ============================================================
-# 7. EVALUATE MODEL
-# ============================================================
+    # --------------------------------------------------
+    # 5. EVALUATE MODEL
+    # --------------------------------------------------
 
-predictions = model.predict(X_test)
+    log("\nSTEP 4: Evaluating model")
 
-accuracy = accuracy_score(
-    y_test,
-    predictions
-)
+    predictions = model.predict(X_test)
 
-print(
-    "\nModel Accuracy:",
-    round(accuracy * 100, 2),
-    "%"
-)
+    accuracy = accuracy_score(y_test, predictions)
 
-print("\nClassification Report:")
+    log("Accuracy: " + str(round(accuracy * 100, 2)) + "%")
 
-print(
-    classification_report(
+    log("\nClassification report:")
+    log(classification_report(
         y_test,
         predictions,
         zero_division=0
-    )
-)
-
-print("\nConfusion Matrix:")
-
-print(
-    confusion_matrix(
-        y_test,
-        predictions
-    )
-)
-
-# ============================================================
-# 8. FEATURE IMPORTANCE
-# ============================================================
-
-importance = pd.DataFrame({
-    "Feature": X.columns,
-    "Importance": model.feature_importances_
-}).sort_values(
-    by="Importance",
-    ascending=False
-)
-
-print("\nFeature Importance:")
-print(importance)
-
-# ============================================================
-# 9. CREATE LOCAL OUTPUT DIRECTORIES
-# ============================================================
-
-output_dir = "/tmp/dairo-xgboost-output"
-
-os.makedirs(
-    output_dir,
-    exist_ok=True
-)
-
-print("\nLocal output directory:", output_dir)
-
-# ============================================================
-# 10. SAVE NATIVE XGBOOST JSON MODEL
-# ============================================================
-
-model_path = os.path.join(
-    output_dir,
-    "model.json"
-)
-
-model.save_model(model_path)
-
-if not os.path.isfile(model_path):
-    raise FileNotFoundError(
-        "model.json was not created"
-    )
-
-model_size = os.path.getsize(model_path)
-
-if model_size == 0:
-    raise RuntimeError(
-        "model.json is empty"
-    )
-
-print("\nModel saved successfully:", model_path)
-print("Model size:", model_size, "bytes")
-
-# ============================================================
-# 11. SAVE DATASET AND PREDICTIONS
-# ============================================================
-
-dataset_path = os.path.join(
-    output_dir,
-    "customer_churn_dataset.csv"
-)
-
-df.to_csv(
-    dataset_path,
-    index=False
-)
-
-prediction_results = X_test.copy()
-
-prediction_results["actual_churn"] = y_test.values
-prediction_results["predicted_churn"] = predictions
-
-prediction_path = os.path.join(
-    output_dir,
-    "customer_churn_predictions.csv"
-)
-
-prediction_results.to_csv(
-    prediction_path,
-    index=False
-)
-
-importance_path = os.path.join(
-    output_dir,
-    "feature_importance.csv"
-)
-
-importance.to_csv(
-    importance_path,
-    index=False
-)
-
-# ============================================================
-# 12. SAVE MODEL METADATA
-# ============================================================
-
-metadata = {
-    "model_name": "XGBoost Customer Churn",
-    "algorithm": "XGBClassifier",
-    "framework": "xgboost",
-    "format": "xgboost",
-    "model_format": "json",
-    "model_file": "model.json",
-    "xgboost_version": xgb.__version__,
-    "scikit_learn_version": sklearn.__version__,
-    "accuracy": float(accuracy),
-    "training_records": int(len(X_train)),
-    "testing_records": int(len(X_test)),
-    "features": list(X.columns),
-    "created_at": datetime.now().isoformat()
-}
-
-metadata_path = os.path.join(
-    output_dir,
-    "model_metadata.json"
-)
-
-with open(metadata_path, "w") as f:
-    json.dump(
-        metadata,
-        f,
-        indent=4
-    )
-
-print("\nModel metadata saved successfully")
-
-# ============================================================
-# 13. RELOAD AND VALIDATE MODEL
-# ============================================================
-
-loaded_model = XGBClassifier()
-
-loaded_model.load_model(model_path)
-
-reloaded_predictions = loaded_model.predict(X_test)
-
-if np.array_equal(
-    predictions,
-    reloaded_predictions
-):
-    print("\nModel reload validation: PASSED")
-else:
-    raise RuntimeError(
-        "XGBoost model reload validation failed"
-    )
-
-# ============================================================
-# 14. TEST NEW CUSTOMER PREDICTIONS
-# ============================================================
-
-new_customers = pd.DataFrame({
-    "tenure": [3, 48, 12],
-    "monthly_charges": [120, 65, 100],
-    "support_calls": [8, 1, 5],
-    "usage_hours": [30, 150, 70]
-})
-
-new_predictions = loaded_model.predict(
-    new_customers
-)
-
-new_customers["predicted_churn"] = new_predictions
-
-new_customers["prediction_label"] = (
-    new_customers["predicted_churn"].map({
-        0: "Not Likely to Churn",
-        1: "Likely to Churn"
-    })
-)
-
-new_predictions_path = os.path.join(
-    output_dir,
-    "new_customer_predictions.csv"
-)
-
-new_customers.to_csv(
-    new_predictions_path,
-    index=False
-)
-
-print("\nNew Customer Predictions:")
-print(new_customers)
-
-# ============================================================
-# 15. WRITE MODEL USING DAIRO SDK
-# ============================================================
-
-print("\nWriting model to DAIRO artifact storage...")
-
-with open(model_path, "rb") as f:
-    model_bytes = f.read()
-
-if not model_bytes:
-    raise RuntimeError(
-        "Model file contains no data"
-    )
-
-# IMPORTANT:
-# Write the model under the model/ artifact directory.
-# This is intended to address the previous missing model/
-# packaging output.
-
-dairo.write(
-    "model/model.json",
-    model_bytes
-)
-
-print("DAIRO model write completed")
-
-# Save metadata separately from the model directory
-
-with open(metadata_path, "rb") as f:
-    metadata_bytes = f.read()
-
-dairo.write(
-    "model_metadata.json",
-    metadata_bytes
-)
-
-print("DAIRO metadata write completed")
-
-# ============================================================
-# 16. VERIFY DAIRO ARTIFACT OUTPUT
-# ============================================================
-
-print("\nChecking DAIRO artifact storage...")
-
-dairo_files = dairo.ls("model")
-
-print("DAIRO model directory listing:")
-print(dairo_files)
-
-# ============================================================
-# 17. UPLOAD FILES TO CUSTOM S3 BACKUP LOCATION
-# ============================================================
-
-print("\nUploading files to S3 backup...")
-
-files_to_upload = [
-    "model.json",
-    "model_metadata.json",
-    "customer_churn_dataset.csv",
-    "customer_churn_predictions.csv",
-    "feature_importance.csv",
-    "new_customer_predictions.csv"
-]
-
-uploaded_objects = []
-
-for filename in files_to_upload:
-
-    local_path = os.path.join(
+    ))
+
+    log("Confusion matrix:")
+    log(str(confusion_matrix(y_test, predictions)))
+
+    # --------------------------------------------------
+    # 6. SAVE MODEL LOCALLY
+    # --------------------------------------------------
+
+    log("\nSTEP 5: Saving model")
+
+    output_dir = "/tmp/dairo-xgboost-output"
+    os.makedirs(output_dir, exist_ok=True)
+
+    model_path = os.path.join(output_dir, "model.json")
+
+    model.save_model(model_path)
+
+    if not os.path.isfile(model_path):
+        raise FileNotFoundError("model.json was not created")
+
+    model_size = os.path.getsize(model_path)
+
+    if model_size == 0:
+        raise RuntimeError("model.json is empty")
+
+    log("Model saved: " + model_path)
+    log("Model size: " + str(model_size) + " bytes")
+
+    # --------------------------------------------------
+    # 7. RELOAD AND VALIDATE MODEL
+    # --------------------------------------------------
+
+    log("\nSTEP 6: Validating saved model")
+
+    loaded_model = XGBClassifier()
+    loaded_model.load_model(model_path)
+
+    reloaded_predictions = loaded_model.predict(X_test)
+
+    if not np.array_equal(predictions, reloaded_predictions):
+        raise RuntimeError("Model reload validation failed")
+
+    log("Model reload validation: PASSED")
+
+    # --------------------------------------------------
+    # 8. SAVE METADATA
+    # --------------------------------------------------
+
+    metadata = {
+        "model_name": "XGBoost Customer Churn",
+        "algorithm": "XGBClassifier",
+        "framework": "xgboost",
+        "model_format": "json",
+        "model_file": "model.json",
+        "xgboost_version": xgb.__version__,
+        "scikit_learn_version": sklearn.__version__,
+        "accuracy": float(accuracy),
+        "training_records": int(len(X_train)),
+        "testing_records": int(len(X_test)),
+        "features": features,
+        "created_at": datetime.now().isoformat()
+    }
+
+    metadata_path = os.path.join(
         output_dir,
-        filename
+        "model_metadata.json"
     )
 
-    if not os.path.isfile(local_path):
-        raise FileNotFoundError(
-            "Missing output file: " + local_path
-        )
+    with open(metadata_path, "w") as f:
+        json.dump(metadata, f, indent=4)
 
-    s3_key = S3_PREFIX + filename
+    log("Model metadata saved")
 
-    print("\nUploading:", filename)
+    # --------------------------------------------------
+    # 9. WRITE MODEL TO DAIRO ARTIFACT STORAGE
+    # --------------------------------------------------
 
-    s3_client.upload_file(
-        local_path,
-        S3_BUCKET,
-        s3_key
-    )
+    log("\nSTEP 7: Writing model to DAIRO artifact storage")
 
-    uploaded_objects.append(s3_key)
+    with open(model_path, "rb") as f:
+        model_bytes = f.read()
 
-    print(
-        "Uploaded:",
-        "s3://" + S3_BUCKET + "/" + s3_key
-    )
+    if not model_bytes:
+        raise RuntimeError("Model file is empty")
 
-print("\nAll custom S3 backup files uploaded")
+    # Expected model artifact directory convention.
+    dairo.write("model/model.json", model_bytes)
 
-# ============================================================
-# 18. VERIFY S3 UPLOAD
-# ============================================================
+    log("DAIRO model write call completed")
 
-print("\nVerifying S3 objects...")
+    # Write metadata separately from the model artifact.
+    with open(metadata_path, "rb") as f:
+        metadata_bytes = f.read()
 
-for s3_key in uploaded_objects:
+    dairo.write("model_metadata.json", metadata_bytes)
 
-    response = s3_client.head_object(
-        Bucket=S3_BUCKET,
-        Key=s3_key
-    )
+    log("DAIRO metadata write call completed")
 
-    print(
-        "VERIFIED:",
-        "s3://" + S3_BUCKET + "/" + s3_key,
-        "| Size:",
-        response["ContentLength"],
-        "bytes"
-    )
+    # --------------------------------------------------
+    # 10. FINAL SUMMARY
+    # --------------------------------------------------
 
-# ============================================================
-# 19. FINAL SUMMARY
-# ============================================================
+    log("\n" + "=" * 65)
+    log("XGBOOST TRAINING COMPLETED SUCCESSFULLY")
+    log("=" * 65)
 
-print("\n" + "=" * 70)
+    log("Algorithm: XGBoost Classifier")
+    log("Model format: Native XGBoost JSON")
+    log("Model filename: model.json")
+    log("Model size: " + str(model_size) + " bytes")
+    log("Accuracy: " + str(round(accuracy * 100, 2)) + "%")
+    log("Model reload validation: PASSED")
+    log("DAIRO write call: COMPLETED")
+    log("Expected artifact path: model/model.json")
 
-print("XGBOOST TRAINING AND VALIDATION COMPLETED")
+    log("=" * 65)
 
-print("=" * 70)
-
-print("Job: sci-py-xgboost-v2")
-print("Algorithm: XGBoost Classifier")
-print("Framework: XGBoost")
-print("Model Format: Native JSON")
-print("Model Filename: model.json")
-print("Accuracy:", round(accuracy * 100, 2), "%")
-print("Model Size:", model_size, "bytes")
-print("Training Records:", len(X_train))
-print("Testing Records:", len(X_test))
-print("Model Reload Validation: PASSED")
-print("DAIRO SDK Write: Completed")
-print("S3 Backup Upload: Completed")
-
-print("\nDAIRO Artifact Path:")
-print("model/model.json")
-
-print("\nCustom S3 Backup Destination:")
-print(S3_DESTINATION)
-
-print("\nUploaded Objects:")
-
-for key in uploaded_objects:
-    print("s3://" + S3_BUCKET + "/" + key)
-
-print("\nNext Step: Verify model registration and packaging in DAIRO UI.")
-
-print("=" * 70)
+except Exception as error:
+    log("\nTRAINING JOB FAILED")
+    log(repr(error))
+    traceback.print_exc()
+    raise
