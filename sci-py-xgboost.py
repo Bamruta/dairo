@@ -1,22 +1,21 @@
+
 # ============================================================
 # DAIRO SCIENTIFIC PYTHON
 # XGBOOST - CUSTOMER CHURN PREDICTION
 #
-# Algorithm       : XGBoost Classifier
-# Framework       : XGBoost
-# Model Format    : Native XGBoost JSON
-# Model Filename  : model.json
-# Artifact Upload : DAIRO SDK + S3
-#
-# S3 DESTINATION:
-# s3://velero-backup-aws-dha/dairo-qa/
-# 896273f9-6e5d-4d58-9258-1f9613d04c18/sci-py-xgboost/
+# Job Name       : sci-py-xgboost-v2
+# Algorithm      : XGBoost Classifier
+# Framework      : XGBoost
+# Model Format   : Native XGBoost JSON
+# Model Filename : model.json
+# Artifact Path  : model/model.json
+# Storage        : DAIRO SDK + S3
+# GPU            : Not Required
 # ============================================================
 
 import os
 import sys
 import json
-import xgboost as xgb
 import importlib.util
 from datetime import datetime
 from urllib.parse import urlparse
@@ -37,16 +36,14 @@ required_packages = [
 missing_packages = []
 
 for package in required_packages:
-
     if importlib.util.find_spec(package) is None:
         missing_packages.append(package)
 
 if missing_packages:
-
     raise ImportError(
         "Missing required packages: "
         + ", ".join(missing_packages)
-        + ". Please check the selected XGBoost image."
+        + ". Install them through the DAIRO runtime configuration."
     )
 
 import numpy as np
@@ -83,13 +80,12 @@ print("Boto3:", boto3.__version__)
 print("DAIRO SDK: Available")
 
 # ============================================================
-# 3. DAIRO S3 CONFIGURATION
+# 3. DAIRO STORAGE CONFIGURATION
 # ============================================================
 
 STORAGE_URI = os.environ.get("DAIRO_STORAGE_URI")
 
 if not STORAGE_URI:
-
     raise EnvironmentError(
         "DAIRO_STORAGE_URI is not configured"
     )
@@ -97,36 +93,34 @@ if not STORAGE_URI:
 parsed_uri = urlparse(STORAGE_URI)
 
 if parsed_uri.scheme != "s3" or not parsed_uri.netloc:
-
     raise ValueError(
         "Invalid DAIRO_STORAGE_URI: " + STORAGE_URI
     )
 
 S3_BUCKET = parsed_uri.netloc
 
-BASE_PREFIX = parsed_uri.path.lstrip("/").rstrip("/")
+BASE_PREFIX = parsed_uri.path.strip("/")
 
-S3_PREFIX = BASE_PREFIX + "/sci-py-xgboost/"
+# Separate backup folder for this new job
+S3_PREFIX = (
+    BASE_PREFIX + "/" if BASE_PREFIX else ""
+) + "sci-py-xgboost-v2/"
 
 S3_DESTINATION = (
     "s3://" + S3_BUCKET + "/" + S3_PREFIX
 )
 
-print("\nConfigured base URI:", STORAGE_URI)
+print("\nDAIRO base storage:", STORAGE_URI)
+print("Custom S3 backup:", S3_DESTINATION)
 
-print("Final S3 destination:", S3_DESTINATION)
-
-# Use credentials and region configured in the pod.
-# No AWS access keys are hardcoded.
-
+# Use credentials configured in the DAIRO pod
 session = boto3.Session()
-
 s3_client = session.client("s3")
 
 print("AWS Region:", session.region_name)
 
 # ============================================================
-# 4. GENERATE CUSTOMER DATASET
+# 4. GENERATE CUSTOMER CHURN DATASET
 # ============================================================
 
 np.random.seed(42)
@@ -176,13 +170,11 @@ df = pd.DataFrame({
 })
 
 print("\nDataset generated successfully")
-
 print(df.head())
 
 print("\nDataset shape:", df.shape)
 
 print("\nChurn distribution:")
-
 print(df["churn"].value_counts())
 
 # ============================================================
@@ -209,7 +201,6 @@ X_train, X_test, y_train, y_test = train_test_split(
 )
 
 print("\nTraining records:", len(X_train))
-
 print("Testing records:", len(X_test))
 
 # ============================================================
@@ -248,8 +239,11 @@ accuracy = accuracy_score(
     predictions
 )
 
-print("\nModel Accuracy:",
-      round(accuracy * 100, 2), "%")
+print(
+    "\nModel Accuracy:",
+    round(accuracy * 100, 2),
+    "%"
+)
 
 print("\nClassification Report:")
 
@@ -283,11 +277,10 @@ importance = pd.DataFrame({
 )
 
 print("\nFeature Importance:")
-
 print(importance)
 
 # ============================================================
-# 9. CREATE LOCAL OUTPUT DIRECTORY
+# 9. CREATE LOCAL OUTPUT DIRECTORIES
 # ============================================================
 
 output_dir = "/tmp/dairo-xgboost-output"
@@ -300,7 +293,7 @@ os.makedirs(
 print("\nLocal output directory:", output_dir)
 
 # ============================================================
-# 10. SAVE XGBOOST MODEL IN JSON FORMAT
+# 10. SAVE NATIVE XGBOOST JSON MODEL
 # ============================================================
 
 model_path = os.path.join(
@@ -311,7 +304,6 @@ model_path = os.path.join(
 model.save_model(model_path)
 
 if not os.path.isfile(model_path):
-
     raise FileNotFoundError(
         "model.json was not created"
     )
@@ -319,13 +311,11 @@ if not os.path.isfile(model_path):
 model_size = os.path.getsize(model_path)
 
 if model_size == 0:
-
     raise RuntimeError(
         "model.json is empty"
     )
 
 print("\nModel saved successfully:", model_path)
-
 print("Model size:", model_size, "bytes")
 
 # ============================================================
@@ -345,7 +335,6 @@ df.to_csv(
 prediction_results = X_test.copy()
 
 prediction_results["actual_churn"] = y_test.values
-
 prediction_results["predicted_churn"] = predictions
 
 prediction_path = os.path.join(
@@ -394,7 +383,6 @@ metadata_path = os.path.join(
 )
 
 with open(metadata_path, "w") as f:
-
     json.dump(
         metadata,
         f,
@@ -417,11 +405,8 @@ if np.array_equal(
     predictions,
     reloaded_predictions
 ):
-
     print("\nModel reload validation: PASSED")
-
 else:
-
     raise RuntimeError(
         "XGBoost model reload validation failed"
     )
@@ -461,7 +446,6 @@ new_customers.to_csv(
 )
 
 print("\nNew Customer Predictions:")
-
 print(new_customers)
 
 # ============================================================
@@ -471,24 +455,28 @@ print(new_customers)
 print("\nWriting model to DAIRO artifact storage...")
 
 with open(model_path, "rb") as f:
-
     model_bytes = f.read()
 
 if not model_bytes:
-
     raise RuntimeError(
         "Model file contains no data"
     )
 
+# IMPORTANT:
+# Write the model under the model/ artifact directory.
+# This is intended to address the previous missing model/
+# packaging output.
+
 dairo.write(
-    "model.json",
+    "model/model.json",
     model_bytes
 )
 
 print("DAIRO model write completed")
 
-with open(metadata_path, "rb") as f:
+# Save metadata separately from the model directory
 
+with open(metadata_path, "rb") as f:
     metadata_bytes = f.read()
 
 dairo.write(
@@ -499,10 +487,21 @@ dairo.write(
 print("DAIRO metadata write completed")
 
 # ============================================================
-# 16. UPLOAD FILES TO EXACT S3 DESTINATION
+# 16. VERIFY DAIRO ARTIFACT OUTPUT
 # ============================================================
 
-print("\nUploading files to S3...")
+print("\nChecking DAIRO artifact storage...")
+
+dairo_files = dairo.ls("model")
+
+print("DAIRO model directory listing:")
+print(dairo_files)
+
+# ============================================================
+# 17. UPLOAD FILES TO CUSTOM S3 BACKUP LOCATION
+# ============================================================
+
+print("\nUploading files to S3 backup...")
 
 files_to_upload = [
     "model.json",
@@ -523,7 +522,6 @@ for filename in files_to_upload:
     )
 
     if not os.path.isfile(local_path):
-
         raise FileNotFoundError(
             "Missing output file: " + local_path
         )
@@ -545,10 +543,10 @@ for filename in files_to_upload:
         "s3://" + S3_BUCKET + "/" + s3_key
     )
 
-print("\nAll files uploaded successfully")
+print("\nAll custom S3 backup files uploaded")
 
 # ============================================================
-# 17. VERIFY S3 UPLOAD
+# 18. VERIFY S3 UPLOAD
 # ============================================================
 
 print("\nVerifying S3 objects...")
@@ -569,18 +567,6 @@ for s3_key in uploaded_objects:
     )
 
 # ============================================================
-# 18. VERIFY DAIRO ARTIFACT STORAGE
-# ============================================================
-
-print("\nChecking DAIRO artifact storage...")
-
-dairo_files = dairo.ls("")
-
-print("DAIRO output listing:")
-
-print(dairo_files)
-
-# ============================================================
 # 19. FINAL SUMMARY
 # ============================================================
 
@@ -590,40 +576,30 @@ print("XGBOOST TRAINING AND VALIDATION COMPLETED")
 
 print("=" * 70)
 
+print("Job: sci-py-xgboost-v2")
 print("Algorithm: XGBoost Classifier")
-
 print("Framework: XGBoost")
-
 print("Model Format: Native JSON")
-
 print("Model Filename: model.json")
-
 print("Accuracy:", round(accuracy * 100, 2), "%")
-
-print("Local Model:", model_path)
-
 print("Model Size:", model_size, "bytes")
-
 print("Training Records:", len(X_train))
-
 print("Testing Records:", len(X_test))
-
 print("Model Reload Validation: PASSED")
-
 print("DAIRO SDK Write: Completed")
+print("S3 Backup Upload: Completed")
 
-print("S3 Upload: Completed")
+print("\nDAIRO Artifact Path:")
+print("model/model.json")
 
-print("\nFinal S3 Destination:")
-
+print("\nCustom S3 Backup Destination:")
 print(S3_DESTINATION)
 
 print("\nUploaded Objects:")
 
 for key in uploaded_objects:
-
     print("s3://" + S3_BUCKET + "/" + key)
 
-print("\nVerify model registration and packaging in DAIRO UI.")
+print("\nNext Step: Verify model registration and packaging in DAIRO UI.")
 
 print("=" * 70)
