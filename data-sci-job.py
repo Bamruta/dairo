@@ -2,6 +2,7 @@
 # ============================================
 # DAIRO DATA SCIENCE TEST
 # Machine Learning without MLflow
+# AWS S3 Model Upload and Verification
 # ============================================
 
 import os
@@ -9,10 +10,13 @@ import sys
 import numpy as np
 import pandas as pd
 import matplotlib
+
 matplotlib.use("Agg")
+
 import matplotlib.pyplot as plt
 import sklearn
 import joblib
+import boto3
 
 from sklearn.datasets import load_iris
 from sklearn.model_selection import train_test_split
@@ -21,13 +25,17 @@ from sklearn.pipeline import make_pipeline
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.svm import SVC
+
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
     confusion_matrix
 )
 
-# Create output directory
+# ============================================
+# CREATE OUTPUT DIRECTORY
+# ============================================
+
 output_dir = "dairo_ml_results"
 os.makedirs(output_dir, exist_ok=True)
 
@@ -41,8 +49,11 @@ print("Python:", sys.version)
 print("NumPy:", np.__version__)
 print("Pandas:", pd.__version__)
 print("Scikit-learn:", sklearn.__version__)
+print("Joblib:", joblib.__version__)
+print("Boto3:", boto3.__version__)
 
 print("All libraries imported successfully!")
+print("Current Working Directory:", os.getcwd())
 
 # ============================================
 # 2. LOAD DATASET
@@ -72,7 +83,8 @@ print(df.head())
 print("\n3. DATASET SPLITTING")
 
 X_train, X_test, y_train, y_test = train_test_split(
-    X, y,
+    X,
+    y,
     test_size=0.2,
     random_state=42,
     stratify=y
@@ -152,7 +164,10 @@ print("\n6. ACCURACY VISUALIZATION")
 
 plt.figure(figsize=(8, 5))
 
-plt.bar(results_df["Model"], results_df["Accuracy"])
+plt.bar(
+    results_df["Model"],
+    results_df["Accuracy"]
+)
 
 plt.title("Machine Learning Model Comparison")
 plt.xlabel("Model")
@@ -179,6 +194,7 @@ best_model_name = results_df.iloc[0]["Model"]
 best_model = models[best_model_name]
 
 print("Best model:", best_model_name)
+print("Best accuracy:", results_df.iloc[0]["Accuracy"])
 
 # ============================================
 # 8. CLASSIFICATION REPORT
@@ -227,7 +243,9 @@ plt.title("Confusion Matrix")
 for i in range(3):
     for j in range(3):
         plt.text(
-            j, i, cm[i, j],
+            j,
+            i,
+            cm[i, j],
             ha="center",
             va="center"
         )
@@ -239,6 +257,8 @@ plt.savefig(
 )
 
 plt.close()
+
+print("Confusion matrix saved!")
 
 # ============================================
 # 10. SAVE TRAINED MODEL
@@ -255,6 +275,80 @@ joblib.dump(best_model, model_path)
 
 print("Model saved successfully!")
 print("File:", os.path.abspath(model_path))
+print("File exists:", os.path.exists(model_path))
+
+# ============================================
+# 10.1 AWS S3 CONFIGURATION
+# ============================================
+
+print("\n10.1 AWS S3 CONFIGURATION")
+
+bucket_name = "velero-backup-aws-dha"
+
+s3_key = (
+    "dairo-qa/896273f9-6e5d-4d58-9258-1f9613d04c18/"
+    "runs/data-sci-job/model/model.joblib"
+)
+
+print("S3 Bucket:", bucket_name)
+print("S3 Destination:", s3_key)
+
+# ============================================
+# 10.2 UPLOAD MODEL TO AWS S3
+# ============================================
+
+print("\n10.2 UPLOADING MODEL TO AWS S3")
+
+if not os.path.exists(model_path):
+    raise FileNotFoundError(
+        f"Model file not found: {os.path.abspath(model_path)}"
+    )
+
+try:
+
+    s3_client = boto3.client("s3")
+
+    s3_client.upload_file(
+        model_path,
+        bucket_name,
+        s3_key
+    )
+
+    print("Model uploaded successfully!")
+    print("S3 URI:", f"s3://{bucket_name}/{s3_key}")
+
+except Exception as e:
+
+    print("S3 upload failed!")
+    print("Error:", str(e))
+    raise
+
+# ============================================
+# 10.3 VERIFY S3 MODEL UPLOAD
+# ============================================
+
+print("\n10.3 VERIFYING S3 UPLOAD")
+
+try:
+
+    response = s3_client.head_object(
+        Bucket=bucket_name,
+        Key=s3_key
+    )
+
+    print("S3 upload verified successfully!")
+    print("Bucket:", bucket_name)
+    print("File:", s3_key)
+    print("File size:", response["ContentLength"], "bytes")
+    print("Last Modified:", response["LastModified"])
+
+    print("Model is available in AWS S3!")
+
+except Exception as e:
+
+    print("S3 verification failed!")
+    print("Error:", str(e))
+    raise
 
 # ============================================
 # 11. LOAD MODEL AND TEST PREDICTION
@@ -280,4 +374,14 @@ for file in os.listdir(output_dir):
 
 print("\n================================")
 print("ALL TESTS COMPLETED SUCCESSFULLY!")
+print("================================")
+
+print("\nFINAL MODEL LOCATION:")
+print(os.path.abspath(model_path))
+
+print("\nFINAL S3 MODEL LOCATION:")
+print(f"s3://{bucket_name}/{s3_key}")
+
+print("\n================================")
+print("DAIRO DATA SCIENCE TEST PASSED")
 print("================================")
